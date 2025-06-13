@@ -1,0 +1,4 @@
+data/
+surf_unet_checkpoints/
+*.out
+*.slurm
