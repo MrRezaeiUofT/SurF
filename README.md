@@ -26,7 +26,7 @@ SurF (Survival-aware Rescaling Flows) is a principled framework for modeling **e
 
 # 🌀 SurF-MNIST: Survival-Aware Rescaling Flows with UNet for Event Time Modeling
 
-This repository contains the official PyTorch implementation of **SurF**, a Survival-Aware Rescaling Flow framework applied to MNIST. We treat pixel intensities as normalized event times and train a generative model using Conditional Flow Matching and survival analysis techniques.
+This example contains an example code for a the SurF applied to MNIST. We treat pixel intensities as normalized event times and train a generative model using Conditional Flow Matching and survival analysis techniques.
 
 ---
 
@@ -37,7 +37,4 @@ This repository contains the official PyTorch implementation of **SurF**, a Surv
 - 🔄 Generates realistic samples via **ODE integration** from exponential base distribution
 - 🔬 Validates model via side-by-side comparisons of generated and original MNIST samples
 
----
-
-## 📁 Project Structure
 
