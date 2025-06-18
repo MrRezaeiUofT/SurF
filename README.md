@@ -1,4 +1,4 @@
-# SurF: Survival-Aware Rescaling Flows
+# 🌊 SurF: Survival-Aware Rescaling Flows
 
 **Official implementation of the paper: _SurF: A Unified Framework for Survival-Aware Generative Modeling via Time Rescaling and Flow Matching_**
 
