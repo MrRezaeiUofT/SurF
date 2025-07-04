@@ -169,7 +169,7 @@ class SurFToyTrainer:
         self.best_loss = float('inf')
         self.train_history = {'epoch': [], 'cfm_loss': [], 'survival_loss': [], 'total_loss': []}
 
-    def compute_loss_items(self,
+    def compute_loss_items_intensity(self,
                            observed: torch.Tensor,   # shape (B,)
                            censored: torch.Tensor,   # shape (B,)
                            num_int_steps: int = 50
@@ -184,14 +184,14 @@ class SurFToyTrainer:
 
         # 1) Flow‐matching (CFM) term
         z   = torch.distributions.Exponential(1.0).sample((B,)).to(self.device)
-        eps = torch.rand(B, device=self.device)
-        x_t = (1 - eps) * z + eps * observed
+        # z   =torch.rand(observed.shape).to(self.device)
+        t = torch.rand(B, device=self.device)
+        x_t = (1 - t) * z + t * observed
         target = observed - z
-        cfm_loss = F.mse_loss(self.model.get_velocity(eps, x_t), target)
-
+        cfm_loss = torch.mean(((self.model.get_velocity(t, x_t)- target) ** 2))
         # 2) Survival term
         #  2a) instantaneous intensities λ(t_i)
-        intensities = self.model.get_intensity(eps, x_t) + 1e-8
+        intensities = self.model.get_intensity(t, x_t) + 1e-8
         events = 1.0 - censored  # Δ_i
 
         #  2b) approximate ∫₀^{t_i} λ(s | ε_i) ds with trapezoidal rule
@@ -200,7 +200,7 @@ class SurFToyTrainer:
         grid    = torch.linspace(0.0, 1.0, steps=num_int_steps,
                                   device=self.device)                # (S,)
         t_grid  = t_max * grid.unsqueeze(0)                           # (B,S)
-        eps_grid = eps.unsqueeze(1).expand_as(t_grid)                 # (B,S)
+        eps_grid = t.unsqueeze(1).expand_as(t_grid)                 # (B,S)
 
         # get_intensity flattens inputs, so we flatten and then reshape back
         flat = self.model.get_intensity(t_grid.flatten(), eps_grid.flatten())  # (B*S,)
@@ -211,21 +211,84 @@ class SurFToyTrainer:
 
         # per‐sample NLL
         nll = -events * torch.log(intensities) + cumulative
-        surv_loss = nll.mean()
+        surv_loss = (nll).mean()
 
-        return cfm_loss, surv_loss
+        return cfm_loss, surv_loss, t
+    def compute_loss_items_velocity(self,
+                       observed: torch.Tensor,   # shape (B,)
+                       censored: torch.Tensor,   # shape (B,)
+                       num_int_steps: int = 50
+                       ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Returns (cfm_loss, censor_loss, t).
+        Joint loss:
+        L_total = L_CFM + alpha * L_censor
+        """
+        B = observed.shape[0]
+
+        # 1) Flow‐matching (CFM) term
+        z = torch.distributions.Exponential(1.0).sample((B,)).to(self.device)  # base
+        t = torch.rand(B, device=self.device)  # interpolation weight
+        x_eps = (1 - t) * z + t * observed
+        target = observed - z
+        cfm_loss = torch.mean((self.model.get_velocity(t, x_eps) - target) ** 2)
+
+        # 2) Censoring loss (survival)
+        events = 1.0 - censored  # Δ_i
+
+        # 2a) λ_θ(y_i) at observed points
+        y_tensor = observed  # (B,)
+        eps_tensor = t  # reuse the same ε
+
+        # approximate z ≈ y - v_θ(y,ε) for inverse mapping
+        z_y = y_tensor - self.model.get_velocity(y_tensor, eps_tensor)
+
+        h = 1e-4
+        z_y_plus_h = z_y + h
+        v_z = self.model.get_velocity(y_tensor, eps_tensor)
+        v_z_plus_h = self.model.get_velocity(y_tensor, eps_tensor + h)
+
+        dv_dz = (v_z_plus_h - v_z) / h
+        lambda_y = (1.0 + dv_dz).clamp(min=1e-8).reciprocal()
+
+        # 2b) compute Λ_θ(y_i) ≈ ∫₀^{y_i} λ_θ(s) ds via trapezoidal rule
+        t_grid = torch.linspace(0.0, 1.0, steps=num_int_steps, device=self.device)  # (S,)
+        y_max = y_tensor.unsqueeze(1)  # (B,1)
+        t_grid_scaled = y_max * t_grid.unsqueeze(0)  # (B,S)
+        eps_grid = eps_tensor.unsqueeze(1).expand_as(t_grid_scaled)
+
+        z_grid = t_grid_scaled - self.model.get_velocity(t_grid_scaled.flatten(), eps_grid.flatten()).view(B, num_int_steps)
+
+        v_grid = self.model.get_velocity(t_grid_scaled.flatten(), eps_grid.flatten()).view(B, num_int_steps)
+        v_grid_plus_h = self.model.get_velocity((t_grid_scaled + h).flatten(), eps_grid.flatten()).view(B, num_int_steps)
+
+        dv_dz_grid = ((v_grid_plus_h - v_grid) / h).clamp(min=1e-8)
+
+        lambda_grid = (1.0 + dv_dz_grid).reciprocal()  # (B,S)
+
+        cumulative = torch.trapz(lambda_grid, t_grid_scaled, dim=1)  # (B,)
+
+        # per‐sample censor loss
+        censor_loss_per_sample = -events * torch.log(lambda_y) + cumulative
+        censor_loss = censor_loss_per_sample.mean()
+
+        return cfm_loss, censor_loss, t
 
     def train_step(self,
                    observed: np.ndarray,
                    censored: np.ndarray,
-                   alpha: float = 1.0
+                   alpha: float = 1.0,
+                   mode: str='intensity'
                    ) -> Tuple[float, float, float]:
         obs = torch.tensor(observed, dtype=torch.float32, device=self.device)
         cen = torch.tensor(censored, dtype=torch.float32, device=self.device)
         self.optimizer.zero_grad()
+        if mode == 'intensity':
+            l_cfm, l_surv, ts = self.compute_loss_items_intensity(obs, cen)
+        else:
+            l_cfm, l_surv, ts = self.compute_loss_items_velocity(obs, cen)
+        total = l_cfm+ alpha * l_surv
 
-        l_cfm, l_surv = self.compute_loss_items(obs, cen)
-        total = l_cfm + alpha * l_surv
         total.backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
@@ -236,13 +299,14 @@ class SurFToyTrainer:
               observed: np.ndarray,
               censored: np.ndarray,
               num_epochs: int = 200,
+              mode: str = 'intensity',
               alpha: float = 1.0,
               batch_size: int = 64,
               log_interval: int = 20):
         n = len(observed)
         for ep in range(1, num_epochs + 1):
             idx = np.random.choice(n, batch_size, replace=False)
-            l_cfm, l_surv, l_tot = self.train_step(observed[idx], censored[idx], alpha)
+            l_cfm, l_surv, l_tot = self.train_step(observed[idx], censored[idx], alpha, mode=mode)
             self.train_history['epoch'].append(ep)
             self.train_history['cfm_loss'].append(l_cfm)
             self.train_history['survival_loss'].append(l_surv)
@@ -280,64 +344,125 @@ class SurFToyAnalyzer:
         self.model.eval()
 
     def get_learned_survival_function(self, t_grid: np.ndarray, n_points: int = 100) -> np.ndarray:
-        """Compute learned survival function S(t) = exp(-∫₀ᵗ λ(s)ds)"""
+        """
+        Compute learned survival function:
+            S(t) = exp( - ∫₀ᵗ λ_θ(s) ds )
+        with λ_θ(s) = (1 + dv/dz)^{-1}.
+
+        We approximate derivative of v_θ w.r.t z numerically.
+        """
         survival_values = []
-        
+
         with torch.no_grad():
-            for t in t_grid:
-                # Create integration grid from 0 to t
-                if t <= 0:
+            # Sample a fixed ε for this survival curve
+            epsilon_scalar = torch.rand(1, device=self.device)
+
+            for t_end in t_grid:
+                if t_end <= 0:
                     survival_values.append(1.0)
                     continue
-                    
-                int_grid = np.linspace(0, t, n_points)
-                t_tensor = torch.tensor(int_grid, dtype=torch.float32, device=self.device)
-                eps_tensor = torch.rand_like(t_tensor, device=self.device)
-                
-                # Get intensities
-                intensities = self.model.get_intensity(t_tensor, eps_tensor).cpu().numpy()
-                
-                # Integrate using trapezoidal rule
-                cum_hazard = np.trapz(intensities, int_grid)
+
+                # Create grid from 0 to t
+                t_grid_local = np.linspace(0, t_end, n_points)
+                t_tensor = torch.tensor(t_grid_local, dtype=torch.float32, device=self.device)
+                eps_tensor = epsilon_scalar.expand_as(t_tensor)
+
+                # Estimate z corresponding to each t via inverse mapping approx
+                # Here we approximate z ≈ t - v(t,z=0) (could be refined with Newton-Raphson)
+                z_tensor = t_tensor - self.model.get_velocity(t_tensor, eps_tensor)
+
+                # Compute velocity at z and z+h for derivative
+                h = 1e-4
+                z_plus_h = z_tensor + h
+                v_z = self.model.get_velocity(t_tensor, eps_tensor)
+                v_z_plus_h = self.model.get_velocity(t_tensor, eps_tensor + h)
+
+                # Approximate derivative d v/d z
+                dv_dz = (v_z_plus_h - v_z) / h
+
+                # Compute λ = 1 / (1 + dv/dz)
+                lambda_theta = (1.0 + dv_dz).clamp(min=1e-6).reciprocal()
+
+                # Integrate cumulative hazard
+                lambda_np = lambda_theta.cpu().numpy()
+                cum_hazard = np.trapz(lambda_np, t_grid_local)
+
                 survival_values.append(np.exp(-cum_hazard))
-        
+
         return np.array(survival_values)
 
+
     def sample_ode_method(self,
-                          n_samples: int = 1000,
-                          method: str = 'rk4',
-                          rtol: float = 1e-6,
-                          atol: float = 1e-8
-                          ) -> np.ndarray:
+                  n_samples: int = 1000,
+                  mode: str = 'velocity',  # or 'intensity'
+                  method: str = 'rk4',
+                  rtol: float = 1e-6,
+                  atol: float = 1e-8
+                  ) -> np.ndarray:
         """
-        Sample event times by solving dx/dε = v(x, ε) with torchdiffeq.odeint
+        Sample event times from the model.
+
+        Args:
+            n_samples: number of samples
+            mode: 'velocity' (default) or 'intensity'
+            method: ODE solver method (only for velocity)
+            rtol, atol: ODE tolerances
+
+        Returns:
+            np.ndarray of sampled event times (n_samples,)
         """
-        samples = []
         with torch.no_grad():
-            for _ in range(n_samples):
-                # z0 ~ Exp(1), shape (1,)
-                z0 = torch.distributions.Exponential(1.0).sample((1,)).to(self.device)
-                ts = torch.linspace(0.0, 1.0, steps=10, device=self.device)
+            if mode == 'velocity':
+                # --- velocity-based flow sampling ---
+                z0 = torch.distributions.Exponential(1.0).sample((n_samples, 1)).to(self.device)  # (B,1)
+                eps_grid = torch.linspace(0.0, 1.0, steps=8, device=self.device)  # ε ∈ [0,1]
 
-                def vector_field(t, x):
-                    # x: shape (1,), eps: scalar tensor
-                    t_tensor = t.expand_as(x)
-                    return self.model.get_velocity(t_tensor, x)
+                def vector_field(eps, z):
+                    eps_vec = eps.expand(n_samples)
+                    z_flat = z.squeeze(-1)
+                    v = self.model.get_velocity(eps_vec, z_flat)
+                    return v.unsqueeze(-1)
 
-                # solve ODE along eps dimension
                 zt = odeint(
-                    vector_field,
-                    z0,
-                    ts,
+                    func=vector_field,
+                    y0=z0,
+                    t=eps_grid,
                     method=method,
                     rtol=rtol,
                     atol=atol
-                )  # shape (steps, 1)
+                )
+                final_samples = zt[-1].squeeze(-1).clamp(min=0.0)  # (B,)
 
-                z_final = zt[-1]
-                samples.append(z_final.clamp(min=0.0).item())
+            elif mode == 'intensity':
+                # --- intensity-based inverse transform sampling ---
+                # u ~ Uniform(0,1), then t = Λ⁻¹(-log(u))
+                u = torch.rand(n_samples, device=self.device).clamp(min=1e-8)
+                target_cum_hazard = -torch.log(u)
 
-        return np.array(samples)
+                t_samples = []
+                t_max = 10.0  # upper bound for search
+                n_grid = 100
+                grid = torch.linspace(0.0, t_max, n_grid, device=self.device)  # (n_grid,)
+
+                # precompute λ(t) and cumulative Λ(t)
+                eps = torch.rand(1, device=self.device)  # fixed ε for all
+                lambda_vals = self.model.get_intensity(grid, eps.expand_as(grid))  # (n_grid,)
+                cum_hazard = torch.cumsum(lambda_vals, dim=0) * (grid[1] - grid[0])  # trapezoidal approx
+
+                # for each target, find smallest t where Λ(t) >= target
+                for h in target_cum_hazard:
+                    idx = torch.searchsorted(cum_hazard, h)
+                    t = grid[min(idx, n_grid-1)]
+                    t_samples.append(t)
+
+                final_samples = torch.stack(t_samples)
+
+            else:
+                raise ValueError(f"Unsupported mode: {mode}")
+
+        return final_samples.cpu().numpy()
+
+
 
     def plot_comprehensive_analysis(self,
                                    observed: np.ndarray,
@@ -345,7 +470,8 @@ class SurFToyAnalyzer:
                                    true_times: np.ndarray,
                                    hazard_func: callable,
                                    data_generator: SurvivalDataGenerator,
-                                   n_samples: int = 1000):
+                                   n_samples: int = 1000,
+                                   mode: str = 'velocity'):
         """
         Comprehensive analysis with 4 key plots:
         1. Initial data distribution (observed vs true times)
@@ -356,7 +482,7 @@ class SurFToyAnalyzer:
         
         # Generate samples using the model
         print("Generating samples from learned model...")
-        generated_samples = self.sample_ode_method(n_samples)
+        generated_samples = self.sample_ode_method(n_samples,mode=mode)
         
         # Create time grid for survival function comparison
         t_max = max(np.max(true_times), np.max(observed), np.max(generated_samples))
@@ -434,22 +560,23 @@ class SurFToyAnalyzer:
         print(f"Generated     - Mean: {np.mean(generated_samples):.3f}, Std: {np.std(generated_samples):.3f}")
         
         # Compute survival function errors
-        mse_survival = np.mean((true_survival - predicted_survival) ** 2)
-        print(f"\nSurvival Function MSE: {mse_survival:.6f}")
+        mae_survival = np.mean(np.abs((true_survival - predicted_survival)))
+        print(f"\nSurvival Function MAE: {mae_survival:.6f}")
         
         return generated_samples, true_survival, predicted_survival
 
 
-def main():
+
+if __name__ == '__main__':
     ts = datetime.now().strftime("%Y%m%d")
     out = f'./surf_toy_results_{ts}'
     os.makedirs(out, exist_ok=True)
-    SAMPLE_SIZE = 2000
+    SAMPLE_SIZE = 4000
 
     print("1. Generating data...")
     gen = SurvivalDataGenerator(seed=42)
     # obs_w, cen_w, true_w = gen.generate_weibull_data(SAMPLE_SIZE, 0.5, 2.0, 0.0)
-    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.0)
+    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.2)
     # print(f"Weibull: {len(obs_w)} samples, {100 * np.mean(cen_w):.1f}% censored")
     print(f"Mixed: {len(obs_m)} samples, {100 * np.mean(cen_m):.1f}% censored")
 
@@ -457,20 +584,20 @@ def main():
     print(f"Using device: {device}")
     
     print("\n2. Training model...")
-    model = SurFToyModel(hidden_dim=64, num_layers=2, time_emb_dim=16)
+    model = SurFToyModel(hidden_dim=16, num_layers=3, time_emb_dim=16)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, num_epochs=1000, alpha=0.0, batch_size=128, log_interval=500)
+    trainer.train(obs_m, cen_m,mode='intensity', num_epochs=2000, alpha=2, batch_size=128, log_interval=500)
     trainer.plot_training_history()
 
     # Load best model
     best = os.path.join(out, 'best_model.pth')
     model.load_state_dict(torch.load(best, map_location=device))
 
-    print("\n3. Analysis...")
+
+    print("\n3. Analysis...velocity..")
     analyzer = SurFToyAnalyzer(model, device=device, save_dir=out)
     generated_samples, true_survival, predicted_survival = analyzer.plot_comprehensive_analysis(
-        obs_m, cen_m, true_m, hz, gen, n_samples=SAMPLE_SIZE
-    )
+        obs_m, cen_m, true_m, hz, gen, n_samples=SAMPLE_SIZE, mode='velocity')
 
     print("\n4. Generating summary report...")
     summary = {
@@ -496,7 +623,3 @@ def main():
     
     pd.DataFrame([summary]).to_csv(os.path.join(out, 'analysis_summary.csv'), index=False)
     print(f"Analysis complete! Results saved to {out}")
-
-
-if __name__ == '__main__':
-    main()
