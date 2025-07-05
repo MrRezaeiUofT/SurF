@@ -217,7 +217,7 @@ class SurFToyTrainer:
     def compute_loss_items_velocity(self,
                        observed: torch.Tensor,   # shape (B,)
                        censored: torch.Tensor,   # shape (B,)
-                       num_int_steps: int = 50
+                       num_int_steps: int = 20
                        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Returns (cfm_loss, censor_loss, t).
@@ -576,7 +576,7 @@ if __name__ == '__main__':
     print("1. Generating data...")
     gen = SurvivalDataGenerator(seed=42)
     # obs_w, cen_w, true_w = gen.generate_weibull_data(SAMPLE_SIZE, 0.5, 2.0, 0.0)
-    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.2)
+    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.7)
     # print(f"Weibull: {len(obs_w)} samples, {100 * np.mean(cen_w):.1f}% censored")
     print(f"Mixed: {len(obs_m)} samples, {100 * np.mean(cen_m):.1f}% censored")
 
@@ -586,7 +586,7 @@ if __name__ == '__main__':
     print("\n2. Training model...")
     model = SurFToyModel(hidden_dim=16, num_layers=3, time_emb_dim=16)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m,mode='intensity', num_epochs=2000, alpha=2, batch_size=128, log_interval=500)
+    trainer.train(obs_m, cen_m,mode='velocity', num_epochs=2000, alpha=0.2, batch_size=128, log_interval=500)
     trainer.plot_training_history()
 
     # Load best model
