@@ -127,12 +127,12 @@ class SurFToyModel(nn.Module):
 
         self.output_proj = nn.Linear(hidden_dim, 1)
 
-    def get_velocity(self, t: torch.Tensor, epsilon: torch.Tensor) -> torch.Tensor:
+    def get_velocity(self, t: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
         """
         Computes v(t, ε) for each sample
         """
         t_flat = t.reshape(-1)
-        eps_flat = epsilon.reshape(-1, 1)
+        eps_flat = xt.reshape(-1, 1)
         t_emb = self.time_embed(t_flat)  # (B, time_emb_dim)
         x = torch.cat([t_emb, eps_flat], dim=1)  # (B, time_emb_dim+1)
 
@@ -215,86 +215,177 @@ class SurFToyTrainer:
 
         return cfm_loss, surv_loss, t
     def compute_loss_items_velocity(self,
-                       observed: torch.Tensor,   # shape (B,)
-                       censored: torch.Tensor,   # shape (B,)
-                       num_int_steps: int = 20
-                       ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                                observed: torch.Tensor,   # shape (B,)
+                                censored: torch.Tensor,   # shape (B,)
+                                num_int_steps: int = 10
+                                ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Returns (cfm_loss, censor_loss, t).
-        Joint loss:
-        L_total = L_CFM + alpha * L_censor
+        Compute flow-matching loss and censoring-aware survival loss using only velocity field.
+        
+        Implements Algorithm: SurF Training with Velocity-Based Intensity following the paper.
+        
+        Returns:
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: (cfm_loss, censor_loss, interpolated points x_epsilon)
         """
         B = observed.shape[0]
+        
+        # Sample base distribution z_i ~ Exp(1) and interpolation ε_i ~ U(0,1)
+        z = torch.distributions.Exponential(1.0).sample((B,)).to(self.device)
+        epsilon = torch.rand(B, device=self.device)
+        
+        # Compute interpolated points: x_ε = (1-ε) z + ε t
+        x_epsilon = (1 - epsilon) * z + epsilon * observed
+        
+        # CFM Loss: ||v_θ(x_ε, ε) - (t - z)||²
+        target_velocity = observed - z
+        pred_velocity = self.model.get_velocity(epsilon, x_epsilon)
+        cfm_loss = torch.mean((pred_velocity - target_velocity) ** 2)
+        
+        # For censoring loss, we need to handle censored observations properly
+        # Apply censoring: y_i = min(t_i, c_i), δ_i = I(t_i ≤ c_i)
+        # Here we assume censored is already the censoring indicator δ_i
+        # and observed contains the censored times y_i
+        
+        # Compute intensity λ_θ(y_i) = (1 + ∂v_θ/∂z)^{-1} at z = T_θ^{-1}(y_i)
+        # Since we're using time-independent velocity: T_θ(z) = z + v_θ(z)
+        # We need to find z such that z + v_θ(z) = y_i
+        
+        # For computational efficiency, we approximate by evaluating at observed times
+        # This assumes the inverse transformation is approximately identity for small velocities
+        observed_for_grad = observed.clone().requires_grad_(True)
+        
+        # Evaluate velocity at observed times (assuming z ≈ y for small velocity corrections)
+        v_at_observed = self.model.get_velocity(torch.ones_like(observed_for_grad), observed_for_grad)
+        
+        # Compute gradient ∂v_θ/∂z
+        grad_v = torch.autograd.grad(
+            outputs=v_at_observed.sum(),
+            inputs=observed_for_grad,
+            create_graph=True,
+            retain_graph=True
+        )[0]
+        
+        # Intensity: λ_θ(y_i) = (1 + ∂v_θ/∂z)^{-1}
+        lambda_theta = (1.0 + grad_v).clamp(min=1e-8).reciprocal()
+        
+        # Cumulative hazard: Λ_θ(y_i) = ∫_0^{y_i} λ_θ(s) ds
+        # Use numerical integration with trapezoidal rule
+        
+        # Create integration grid for each observation
+        max_time = observed.max().item()
+        integration_points = torch.linspace(0, max_time, num_int_steps, device=self.device)
+        
+        # Expand for batch processing
+        int_grid = integration_points.unsqueeze(0).expand(B, -1)  # (B, num_int_steps)
+        
+        # Scale integration points for each observation
+        time_ratios = observed.unsqueeze(1) / max_time  # (B, 1)
+        scaled_int_grid = int_grid * time_ratios  # (B, num_int_steps)
+        
+        # Flatten for batch processing
+        int_points_flat = scaled_int_grid.reshape(-1)  # (B * num_int_steps,)
+        int_points_flat.requires_grad_(True)
+        
+        # Evaluate velocity at integration points
+        v_int = self.model.get_velocity(torch.ones_like(int_points_flat), int_points_flat)
+        
+        # Compute gradients
+        grad_v_int = torch.autograd.grad(
+            outputs=v_int.sum(),
+            inputs=int_points_flat,
+            create_graph=True,
+            retain_graph=True
+        )[0]
+        
+        # Compute intensity at integration points
+        lambda_int = (1.0 + grad_v_int).clamp(min=1e-8).reciprocal()
+        lambda_int = lambda_int.reshape(B, num_int_steps)  # (B, num_int_steps)
+        
+        # Trapezoidal integration
+        dt = observed.unsqueeze(1) / (num_int_steps - 1)  # (B, 1)
+        
+        # Trapezoidal rule: ∫f(x)dx ≈ (b-a) * [f(a) + 2*sum(f(x_i)) + f(b)] / (2*n)
+        cumulative_lambda = dt.squeeze() * (
+            0.5 * lambda_int[:, 0] +  # First point
+            torch.sum(lambda_int[:, 1:-1], dim=1) +  # Middle points
+            0.5 * lambda_int[:, -1]  # Last point
+        )
+        
+        # Censoring-aware survival loss: -δ_i * log(λ_θ(y_i)) + Λ_θ(y_i)
+        # where δ_i is the censoring indicator (1 if event observed, 0 if censored)
+        log_likelihood_term = -censored * torch.log(lambda_theta + 1e-8)
+        survival_term = cumulative_lambda
+        
+        censor_loss = torch.mean(log_likelihood_term + survival_term)
+        
+        return cfm_loss, censor_loss, x_epsilon
 
-        # 1) Flow‐matching (CFM) term
-        z = torch.distributions.Exponential(1.0).sample((B,)).to(self.device)  # base
-        t = torch.rand(B, device=self.device)  # interpolation weight
-        x_eps = (1 - t) * z + t * observed
-        target = observed - z
-        cfm_loss = torch.mean((self.model.get_velocity(t, x_eps) - target) ** 2)
-
-        # 2) Censoring loss (survival)
-        events = 1.0 - censored  # Δ_i
-
-        # 2a) λ_θ(y_i) at observed points
-        y_tensor = observed  # (B,)
-        eps_tensor = t  # reuse the same ε
-
-        # approximate z ≈ y - v_θ(y,ε) for inverse mapping
-        z_y = y_tensor - self.model.get_velocity(y_tensor, eps_tensor)
-
-        h = 1e-4
-        z_y_plus_h = z_y + h
-        v_z = self.model.get_velocity(y_tensor, eps_tensor)
-        v_z_plus_h = self.model.get_velocity(y_tensor, eps_tensor + h)
-
-        dv_dz = (v_z_plus_h - v_z) / h
-        lambda_y = (1.0 + dv_dz).clamp(min=1e-8).reciprocal()
-
-        # 2b) compute Λ_θ(y_i) ≈ ∫₀^{y_i} λ_θ(s) ds via trapezoidal rule
-        t_grid = torch.linspace(0.0, 1.0, steps=num_int_steps, device=self.device)  # (S,)
-        y_max = y_tensor.unsqueeze(1)  # (B,1)
-        t_grid_scaled = y_max * t_grid.unsqueeze(0)  # (B,S)
-        eps_grid = eps_tensor.unsqueeze(1).expand_as(t_grid_scaled)
-
-        z_grid = t_grid_scaled - self.model.get_velocity(t_grid_scaled.flatten(), eps_grid.flatten()).view(B, num_int_steps)
-
-        v_grid = self.model.get_velocity(t_grid_scaled.flatten(), eps_grid.flatten()).view(B, num_int_steps)
-        v_grid_plus_h = self.model.get_velocity((t_grid_scaled + h).flatten(), eps_grid.flatten()).view(B, num_int_steps)
-
-        dv_dz_grid = ((v_grid_plus_h - v_grid) / h).clamp(min=1e-8)
-
-        lambda_grid = (1.0 + dv_dz_grid).reciprocal()  # (B,S)
-
-        cumulative = torch.trapz(lambda_grid, t_grid_scaled, dim=1)  # (B,)
-
-        # per‐sample censor loss
-        censor_loss_per_sample = -events * torch.log(lambda_y) + cumulative
-        censor_loss = censor_loss_per_sample.mean()
-
-        return cfm_loss, censor_loss, t
 
     def train_step(self,
-                   observed: np.ndarray,
-                   censored: np.ndarray,
-                   alpha: float = 1.0,
-                   mode: str='intensity'
-                   ) -> Tuple[float, float, float]:
+                observed: np.ndarray,
+                censored: np.ndarray,
+                alpha: float = 1.0,
+                mode: str = 'velocity'
+                ) -> Tuple[float, float, float]:
+        """
+        Single training step with proper loss computation.
+        
+        Args:
+            observed: Observed event times (possibly censored)
+            censored: Censoring indicators (1 if event observed, 0 if censored)
+            alpha: Weight for censoring loss
+            mode: 'intensity' or 'velocity' mode
+        
+        Returns:
+            Tuple of (cfm_loss, survival_loss, total_loss)
+        """
         obs = torch.tensor(observed, dtype=torch.float32, device=self.device)
         cen = torch.tensor(censored, dtype=torch.float32, device=self.device)
+        
         self.optimizer.zero_grad()
+        
         if mode == 'intensity':
             l_cfm, l_surv, ts = self.compute_loss_items_intensity(obs, cen)
         else:
             l_cfm, l_surv, ts = self.compute_loss_items_velocity(obs, cen)
-        total = l_cfm+ alpha * l_surv
-
+        
+        # Total loss: L_CFM + α * L_censor
+        total = l_cfm + alpha * l_surv
+        
         total.backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
-
+        
         return l_cfm.item(), l_surv.item(), total.item()
 
+
+    def apply_random_censoring(self, 
+                            event_times: torch.Tensor,
+                            c_min: float = 0.1,
+                            c_max: float = 2.0
+                            ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Apply random censoring to simulate incomplete observations.
+        
+        Args:
+            event_times: True event times
+            c_min, c_max: Censoring threshold range
+        
+        Returns:
+            Tuple of (censored_times, censoring_indicators)
+        """
+        B = event_times.shape[0]
+        
+        # Sample censoring thresholds: c_i ~ U(c_min, c_max)
+        c_thresholds = torch.rand(B, device=self.device) * (c_max - c_min) + c_min
+        
+        # Apply censoring: y_i = min(t_i, c_i)
+        censored_times = torch.min(event_times, c_thresholds)
+        
+        # Censoring indicators: δ_i = I(t_i ≤ c_i)
+        censoring_indicators = (event_times <= c_thresholds).float()
+        
+        return censored_times, censoring_indicators
     def train(self,
               observed: np.ndarray,
               censored: np.ndarray,
@@ -576,7 +667,7 @@ if __name__ == '__main__':
     print("1. Generating data...")
     gen = SurvivalDataGenerator(seed=42)
     # obs_w, cen_w, true_w = gen.generate_weibull_data(SAMPLE_SIZE, 0.5, 2.0, 0.0)
-    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.7)
+    obs_m, cen_m, true_m, hz = gen.generate_mixed_hazard_data(SAMPLE_SIZE, 0.2)
     # print(f"Weibull: {len(obs_w)} samples, {100 * np.mean(cen_w):.1f}% censored")
     print(f"Mixed: {len(obs_m)} samples, {100 * np.mean(cen_m):.1f}% censored")
 
@@ -586,7 +677,7 @@ if __name__ == '__main__':
     print("\n2. Training model...")
     model = SurFToyModel(hidden_dim=16, num_layers=3, time_emb_dim=16)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m,mode='velocity', num_epochs=2000, alpha=0.2, batch_size=128, log_interval=500)
+    trainer.train(obs_m, cen_m,mode='velocity', num_epochs=2000, alpha=1, batch_size=128, log_interval=500)
     trainer.plot_training_history()
 
     # Load best model
