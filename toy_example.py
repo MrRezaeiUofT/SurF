@@ -46,19 +46,19 @@ class SurvivalDataGenerator:
         return observed, censored, true_times
 
     def generate_mixed_hazard_data(self,
-                                   n_samples: int = 1000,
-                                   censoring_rate: float = 0.25
-                                   ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, callable]:
+                               n_samples: int = 1000,
+                               censoring_rate: float = 0.25
+                               ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, callable]:
+
         # define true hazard & cumulative hazard
         def hazard_func(t: float) -> float:
             return 0.05 + 0.5 * np.sin(t / 3) + 0.02 * t
-
 
         def cum_hazard(t: float) -> float:
             result, _ = quad(hazard_func, 0, t)
             return result
 
-        # 1) sample by inversion
+        # 1) sample event times by inversion
         u = np.random.uniform(0, 1, n_samples)
         true_times: List[float] = []
         for ui in u:
@@ -73,14 +73,21 @@ class SurvivalDataGenerator:
             true_times.append(mid)
         true_times = np.array(true_times)
 
-        # 2) determine fixed censoring time for right‐censoring
-        censor_time = np.percentile(true_times, 100 * (1 - censoring_rate))
+        # 2) generate random censoring times for each sample
+        #    set some censoring distribution — e.g., uniform between 0 and max(true_times)
+        censoring_times = np.random.uniform(0, np.max(true_times), n_samples)
 
-        # 3) apply right‐censoring
-        observed = np.minimum(true_times, censor_time)
-        censored = (true_times > censor_time).astype(int)
+        # 3) randomly decide which samples to censor
+        is_censored = np.random.rand(n_samples) < censoring_rate  # binary mask: True = will censor
+
+        # 4) observed time = min(true_time, censoring_time) if censored, else true_time
+        observed = np.where(is_censored, np.minimum(true_times, censoring_times), true_times)
+
+        # 5) censorship indicator: 1 if censored (observed < true_time), else 0
+        censored = (observed < true_times).astype(int)
 
         return observed, censored, true_times, hazard_func
+
 
     def get_true_survival_function(self, t_grid: np.ndarray, hazard_func: callable) -> np.ndarray:
         """Compute true survival function S(t) = exp(-∫₀ᵗ λ(s)ds)"""
