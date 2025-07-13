@@ -19,6 +19,8 @@ from torchdiffeq import odeint
 from lifelines import CoxPHFitter
 from sksurv.ensemble import RandomSurvivalForest
 from sksurv.util import Surv
+from lifelines.utils import concordance_index
+from sklearn.metrics import brier_score_loss
 # Set style for better plots
 plt.style.use('seaborn-v0_8-whitegrid')
 sns.set_palette("husl")
@@ -604,7 +606,7 @@ class SurFToyAnalyzer:
 
             # Integrate cumulative hazard
             lambda_np = lambda_theta.detach().cpu().numpy()
-            cum_hazard = np.trapz(lambda_np, t_grid_local)
+            cum_hazard = np.trapezoid(lambda_np, t_grid_local)
 
             survival_values.append(np.exp(-cum_hazard))
 
@@ -803,98 +805,225 @@ class SurFToyAnalyzer:
         mae_survival = np.mean(np.abs((true_survival - predicted_survival)))
         print(f"\nSurvival Function MAE (for x={x_val_for_plots}): {mae_survival:.6f}")
         
-        return generated_samples, true_survival, predicted_survival
+        return generated_samples, true_survival, predicted_survival 
     
     def compare_with_baselines_and_samples(self,
                                         observed: np.ndarray,
                                         censored: np.ndarray,
                                         true_times: np.ndarray,
-                                        covariates: np.ndarray, # Pass covariates here
-                                        data_generator: SurvivalDataGenerator, # To get true S(t|x)
-                                        hazard_func: Callable, # To get true S(t|x)
+                                        covariates: np.ndarray,
+                                        data_generator: SurvivalDataGenerator,
+                                        hazard_func: Callable,
                                         t_grid: np.ndarray,
                                         n_samples: int = 1000,
-                                        mode: str = 'velocity') -> pd.DataFrame:
+                                        mode: str = 'velocity'):
         """
-        Compare SurF with CoxPH and RSF baselines on survival functions and sample distributions.
-        Now includes covariates in baseline models and evaluates SurF against a specific covariate value.
+        Compare SurF, CoxPH, and RSF models on survival prediction and sample distributions
+        for covariate values x=0 and x=1. Returns metrics table and sampled distributions.
         """
         df = pd.DataFrame({
             'time': observed,
-            'event': 1 - censored, # lifelines expects 1 for event, 0 for censored
-            'covariate': covariates.flatten() # Ensure 1D for DataFrame
+            'event': 1 - censored,
+            'covariate': covariates.flatten()
         })
 
-        # --- Baseline: Cox Proportional Hazards (CoxPH) ---
+        # --- Baseline models ---
         cox = CoxPHFitter()
         cox.fit(df, duration_col='time', event_col='event')
-        
-        # Predict survival for specific covariate values
-        cox_pred_df_x0 = pd.DataFrame({'covariate': [0.0]})
-        cox_pred_df_x1 = pd.DataFrame({'covariate': [1.0]})
-        
-        cox_surv_x0 = cox.predict_survival_function(cox_pred_df_x0, times=t_grid).values.flatten()
-        cox_surv_x1 = cox.predict_survival_function(cox_pred_df_x1, times=t_grid).values.flatten()
 
-        # --- Baseline: Random Survival Forest (RSF) ---
-        X_rsf = df[['covariate']].values # RSF takes features
+        X_rsf = df[['covariate']].values
         y_rsf = Surv.from_arrays(event=(df['event']).astype(bool), time=df['time'])
         rsf = RandomSurvivalForest(n_estimators=100, random_state=42)
         rsf.fit(X_rsf, y_rsf)
-        
-        # Predict survival for specific covariate values for RSF
-        rsf_surv_fn_x0 = rsf.predict_survival_function(np.array([[0.0]]))[0]
-        rsf_times_x0, rsf_surv_x0 = rsf_surv_fn_x0.x, rsf_surv_fn_x0.y
-        
-        rsf_surv_fn_x1 = rsf.predict_survival_function(np.array([[1.0]]))[0]
-        rsf_times_x1, rsf_surv_x1 = rsf_surv_fn_x1.x, rsf_surv_fn_x1.y
 
-        # --- SurF predicted ---
-        # Get SurF's conditional survival functions for x=0 and x=1
-        surf_predicted_x0 = self.get_learned_survival_function(t_grid, x_val=0.0)
-        surf_predicted_x1 = self.get_learned_survival_function(t_grid, x_val=1.0)
+        metrics = []
 
-        # --- Inverse transform sampling from survival curves ---
-        def sample_from_survival(surv_curve, t_points, n_samples):
-            # Ensure survival curve is monotonically decreasing and starts at 1, ends at 0 (approx)
-            surv_curve = np.clip(surv_curve, 0.0, 1.0) # Clip values
-            
-            # Create a CDF from the survival function: CDF(t) = 1 - S(t)
-            cdf_curve = 1.0 - surv_curve
-            
-            # Use np.interp with CDF values on y-axis and time points on x-axis
-            u = np.random.uniform(0, 1, n_samples)
-            
-            # Handle potential non-monotonicity or duplicate values in CDF for interp
-            unique_cdf, unique_indices = np.unique(cdf_curve, return_index=True)
-            unique_t_points = t_points[unique_indices]
+        results = {}  # to collect samples
 
-            # If there are not enough unique points to interpolate, return a default
-            if len(unique_cdf) < 2 or len(unique_t_points) < 2:
-                # Return the maximum time from t_points if curve is flat or problematic
-                return np.full(n_samples, t_points[-1] if len(t_points) > 0 else 0.0)
+        # Variables to store survival curves for plotting
+        surf_predicted_x0, surf_predicted_x1 = None, None
+        cox_surv_x0, cox_surv_x1 = None, None
+        rsf_surv_x0, rsf_surv_x1 = None, None
+        rsf_times_x0, rsf_times_x1 = None, None # RSF survival curve points
 
-            # Interpolate: given U (values for y-axis), find x values (times)
-            samples = np.interp(u, unique_cdf, unique_t_points)
-            return samples
+        # Variables to store samples for plotting
+        surf_samples_x0, surf_samples_x1 = None, None
+        cox_samples_x0, cox_samples_x1 = None, None
+        rsf_samples_x0, rsf_samples_x1 = None, None
 
-        # --- Generate samples conditional on covariates for SurF ---
-        # For sampling, we need to provide covariates. Let's sample for x=0 and x=1
-        # Create synthetic covariates for sampling (n_samples for each x_val)
-        covariates_for_surf_samples_x0 = np.full((n_samples, 1), 0.0)
-        covariates_for_surf_samples_x1 = np.full((n_samples, 1), 1.0)
+        for x_val in [0.0, 1.0]:
+            label = f"(x={int(x_val)})"
 
-        surf_samples_x0 = self.sample_ode_method(n_samples, covariates=covariates_for_surf_samples_x0, mode=mode)
-        surf_samples_x1 = self.sample_ode_method(n_samples, covariates=covariates_for_surf_samples_x1, mode=mode)
-        
-        # Sample from baseline survival functions
-        cox_samples_x0 = sample_from_survival(cox_surv_x0, t_grid, n_samples)
-        cox_samples_x1 = sample_from_survival(cox_surv_x1, t_grid, n_samples)
-        
-        rsf_samples_x0 = sample_from_survival(rsf_surv_x0, rsf_times_x0, n_samples)
-        rsf_samples_x1 = sample_from_survival(rsf_surv_x1, rsf_times_x1, n_samples)
+            # True survival
+            true_s = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=x_val)
 
-        # Plot survival curves
+            # SurF
+            surf_s = self.get_learned_survival_function(t_grid, x_val=x_val)
+
+            # CoxPH
+            cox_df = pd.DataFrame({'covariate': [x_val]})
+            cox_s = cox.predict_survival_function(cox_df, times=t_grid).values.flatten()
+
+            # RSF
+            rsf_fn = rsf.predict_survival_function(np.array([[x_val]]))[0]
+            # RSF directly gives (time, survival) pairs, so we need to store them for plotting
+            rsf_s_interp = np.interp(t_grid, rsf_fn.x, rsf_fn.y)
+
+
+            # Store for plotting
+            if x_val == 0.0:
+                surf_predicted_x0 = surf_s
+                cox_surv_x0 = cox_s
+                rsf_surv_x0 = rsf_fn.y
+                rsf_times_x0 = rsf_fn.x
+            else:
+                surf_predicted_x1 = surf_s
+                cox_surv_x1 = cox_s
+                rsf_surv_x1 = rsf_fn.y
+                rsf_times_x1 = rsf_fn.x
+
+            # MAE/MSE
+            metrics.append({
+                'Model': f'SurF {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - surf_s)),
+                'MSE_S(t)': np.mean((true_s - surf_s) ** 2)
+            })
+            metrics.append({
+                'Model': f'CoxPH {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - cox_s)),
+                'MSE_S(t)': np.mean((true_s - cox_s) ** 2)
+            })
+            metrics.append({
+                'Model': f'RSF {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - rsf_s_interp)), # Use interpolated RSF for metrics
+                'MSE_S(t)': np.mean((true_s - rsf_s_interp) ** 2)
+            })
+
+            # Sampling
+            cov_samples = np.full((n_samples, 1), x_val)
+            surf_samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
+
+            # Sample from survival curves for baselines
+            def sample_from_survival(surv_curve, t_points, n_samples):
+                cdf_curve = 1.0 - surv_curve
+                # Ensure CDF is strictly increasing for interpolation (might not always be for noisy curves)
+                # Remove duplicate time points if any
+                unique_t_points, unique_indices = np.unique(t_points, return_index=True)
+                unique_cdf_curve = cdf_curve[unique_indices]
+
+                # Ensure cdf_curve is sorted and has no plateaus that would cause issues with interp
+                # A common way to handle non-monotonicity is to ensure values are unique before interp
+                # For sampling, ensure cdf_curve is non-decreasing. If it's not, interp might fail.
+                # Here, assuming ideal, monotonic survival curves.
+                u = np.random.uniform(0, 1, n_samples)
+                samples = np.interp(u, unique_cdf_curve, unique_t_points)
+                return samples
+
+            cox_samples = sample_from_survival(cox_s, t_grid, n_samples)
+            rsf_samples = sample_from_survival(rsf_s_interp, t_grid, n_samples) # Use interpolated RSF for sampling
+
+            results[f'surf_s_x{int(x_val)}'] = surf_samples
+            results[f'cox_s_x{int(x_val)}'] = cox_samples
+            results[f'rsf_s_x{int(x_val)}'] = rsf_samples
+
+            if x_val == 0.0:
+                surf_samples_x0 = surf_samples
+                cox_samples_x0 = cox_samples
+                rsf_samples_x0 = rsf_samples
+            else:
+                surf_samples_x1 = surf_samples
+                cox_samples_x1 = cox_samples
+                rsf_samples_x1 = rsf_samples
+
+            # C-index & Brier — per sample
+            risk_scores_surf, risk_scores_cox, risk_scores_rsf = [], [], []
+            probs_at_eval_surf, probs_at_eval_cox, probs_at_eval_rsf = [], [], []
+
+            observed_subset = []
+            event_obs_subset = []
+
+            t_eval = np.median(t_grid)
+
+            for i in range(len(observed)):
+                x_i = covariates[i, 0]
+                if abs(x_i - x_val) > 0.5:  # only include samples near current x_val
+                    continue
+                t_i = observed[i]
+
+                observed_subset.append(t_i)
+                event_obs_subset.append(1 - censored[i])
+
+                # SurF risk
+                s_t_surf = self.get_learned_survival_function(np.array([t_i]), x_val=x_i)[0]
+                risk_scores_surf.append(1 - s_t_surf)
+
+                s_eval_surf = self.get_learned_survival_function(np.array([t_eval]), x_val=x_i)[0]
+                probs_at_eval_surf.append(1 - s_eval_surf)
+
+                # Cox
+                df_xi = pd.DataFrame({'covariate': [x_i]})
+                s_t_cox = cox.predict_survival_function(df_xi, times=[t_i]).values.flatten()[0]
+                risk_scores_cox.append(1 - s_t_cox)
+
+                s_eval_cox = cox.predict_survival_function(df_xi, times=[t_eval]).values.flatten()[0]
+                probs_at_eval_cox.append(1 - s_eval_cox)
+
+                # RSF
+                rsf_fn_xi = rsf.predict_survival_function(np.array([[x_i]]))[0]
+                s_t_rsf = np.interp(t_i, rsf_fn_xi.x, rsf_fn_xi.y)
+                risk_scores_rsf.append(1 - s_t_rsf)
+
+                s_eval_rsf = np.interp(t_eval, rsf_fn_xi.x, rsf_fn_xi.y)
+                probs_at_eval_rsf.append(1 - s_eval_rsf)
+
+            observed_subset = np.array(observed_subset)
+            event_obs_subset = np.array(event_obs_subset)
+
+            # Only compute C-index and Brier if there are enough valid samples
+            # concordance_index needs at least 2 events in the event_obs_subset for a meaningful calculation
+            # and also enough unique risk scores.
+            if len(observed_subset) > 1 and np.sum(event_obs_subset) > 0: # Ensure there's at least one event
+                try:
+                    metrics[-3]['C-index'] = concordance_index(observed_subset, risk_scores_surf, event_obs_subset)
+                except ValueError: # Catch cases where C-index calculation fails (e.g., all risk scores are identical)
+                    metrics[-3]['C-index'] = np.nan
+                try:
+                    metrics[-2]['C-index'] = concordance_index(observed_subset, risk_scores_cox, event_obs_subset)
+                except ValueError:
+                    metrics[-2]['C-index'] = np.nan
+                try:
+                    metrics[-1]['C-index'] = concordance_index(observed_subset, risk_scores_rsf, event_obs_subset)
+                except ValueError:
+                    metrics[-1]['C-index'] = np.nan
+
+                # Brier score also needs a proper set of event observations
+                if len(event_obs_subset) > 0:
+                    metrics[-3]['Brier'] = brier_score_loss(event_obs_subset, probs_at_eval_surf)
+                    metrics[-2]['Brier'] = brier_score_loss(event_obs_subset, probs_at_eval_cox)
+                    metrics[-1]['Brier'] = brier_score_loss(event_obs_subset, probs_at_eval_rsf)
+                else:
+                    metrics[-3]['Brier'] = np.nan
+                    metrics[-2]['Brier'] = np.nan
+                    metrics[-1]['Brier'] = np.nan
+
+            else:
+                metrics[-3]['C-index'] = np.nan
+                metrics[-2]['C-index'] = np.nan
+                metrics[-1]['C-index'] = np.nan
+                metrics[-3]['Brier'] = np.nan
+                metrics[-2]['Brier'] = np.nan
+                metrics[-1]['Brier'] = np.nan
+
+
+        metrics_df = pd.DataFrame(metrics)
+
+        print("\n" + "=" * 60)
+        print("MODEL PERFORMANCE METRICS")
+        print("=" * 60)
+        print(metrics_df.to_string(index=False))
+        print("=" * 60)
+
+        # --- Plotting Survival Functions ---
         fig_surv, axes_surv = plt.subplots(1, 2, figsize=(18, 7))
 
         # Plot for x=0
@@ -925,13 +1054,13 @@ class SurFToyAnalyzer:
         plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.png'), dpi=150)
         plt.show()
 
-        # Plot sample distributions
+        # --- Plotting Sample Distributions ---
         fig_hist, axes_hist = plt.subplots(1, 2, figsize=(18, 7))
 
         # Plot for x=0 relevant samples (true and generated)
         # Filter true times for samples where covariate is near 0
         true_times_x0 = true_times[np.abs(covariates.flatten()) < 0.5] # Selecting a band around x=0
-        
+
         axes_hist[0].hist(true_times_x0, bins=50, alpha=0.4, density=True, label='True (x~0)', color='green')
         axes_hist[0].hist(surf_samples_x0, bins=50, alpha=0.4, density=True, label='SurF (x=0)', color='red')
         axes_hist[0].hist(cox_samples_x0, bins=50, alpha=0.4, density=True, label='CoxPH (x=0)', color='blue')
@@ -940,11 +1069,11 @@ class SurFToyAnalyzer:
         axes_hist[0].set_ylabel('Density')
         axes_hist[0].set_title('Sample Distributions (Covariate x=0)')
         axes_hist[0].legend()
-        axes_hist[0].set_yscale('log')
+        axes_hist[0].set_yscale('log') # Use log scale for density to better visualize skewed distributions
 
         # Plot for x=1 relevant samples
         true_times_x1 = true_times[np.abs(covariates.flatten() - 1.0) < 0.5] # Selecting a band around x=1
-        
+
         axes_hist[1].hist(true_times_x1, bins=50, alpha=0.4, density=True, label='True (x~1)', color='green')
         axes_hist[1].hist(surf_samples_x1, bins=50, alpha=0.4, density=True, label='SurF (x=1)', color='red')
         axes_hist[1].hist(cox_samples_x1, bins=50, alpha=0.4, density=True, label='CoxPH (x=1)', color='blue')
@@ -953,107 +1082,50 @@ class SurFToyAnalyzer:
         axes_hist[1].set_ylabel('Density')
         axes_hist[1].set_title('Sample Distributions (Covariate x=1)')
         axes_hist[1].legend()
-        axes_hist[1].set_yscale('log')
+        axes_hist[1].set_yscale('log') # Use log scale for density
 
         plt.tight_layout()
         plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.png'), dpi=150)
         plt.show()
 
-        # Metrics (MAE, MSE for survival functions)
-        metrics = []
-        
-        true_s_x0 = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=0.0)
-        true_s_x1 = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=1.0)
+        return (metrics_df,
+                results['surf_s_x0'], results['cox_s_x0'], results['rsf_s_x0'],
+                results['surf_s_x1'], results['cox_s_x1'], results['rsf_s_x1'])
 
-        # SurF (x=0)
-        metrics.append({
-            'Model': 'SurF (x=0)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x0 - surf_predicted_x0)),
-            'MSE_S(t)': np.mean((true_s_x0 - surf_predicted_x0) ** 2)
-        })
-        # SurF (x=1)
-        metrics.append({
-            'Model': 'SurF (x=1)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x1 - surf_predicted_x1)),
-            'MSE_S(t)': np.mean((true_s_x1 - surf_predicted_x1) ** 2)
-        })
-        
-        # CoxPH (x=0)
-        metrics.append({
-            'Model': 'CoxPH (x=0)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x0 - cox_surv_x0)),
-            'MSE_S(t)': np.mean((true_s_x0 - cox_surv_x0) ** 2)
-        })
-        # CoxPH (x=1)
-        metrics.append({
-            'Model': 'CoxPH (x=1)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x1 - cox_surv_x1)),
-            'MSE_S(t)': np.mean((true_s_x1 - cox_surv_x1) ** 2)
-        })
-
-        # RSF (x=0) - need to interpolate RSF curve to t_grid for direct comparison
-        rsf_surv_x0_interp = np.interp(t_grid, rsf_times_x0, rsf_surv_x0)
-        metrics.append({
-            'Model': 'RSF (x=0)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x0 - rsf_surv_x0_interp)),
-            'MSE_S(t)': np.mean((true_s_x0 - rsf_surv_x0_interp) ** 2)
-        })
-        # RSF (x=1)
-        rsf_surv_x1_interp = np.interp(t_grid, rsf_times_x1, rsf_surv_x1)
-        metrics.append({
-            'Model': 'RSF (x=1)',
-            'MAE_S(t)': np.mean(np.abs(true_s_x1 - rsf_surv_x1_interp)),
-            'MSE_S(t)': np.mean((true_s_x1 - rsf_surv_x1_interp) ** 2)
-        })
-
-        metrics_df = pd.DataFrame(metrics)
-        print("\n" + "="*60)
-        print("MODEL PERFORMANCE METRICS (Survival Function MAE/MSE)")
-        print("="*60)
-        print(metrics_df.to_string(index=False))
-        print("="*60)
-        
-        return metrics_df, surf_samples_x0, cox_samples_x0, rsf_samples_x0, surf_samples_x1, cox_samples_x1, rsf_samples_x1
 
 if __name__ == '__main__':
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S") # Added timestamp for unique dir
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out = f'./surf_toy_results_{ts}'
     os.makedirs(out, exist_ok=True)
     SAMPLE_SIZE = 4000
-    NUM_COVARIATES = 1 # We're generating one covariate
+    NUM_COVARIATES = 1
 
     print("1. Generating data with non-proportional hazards...")
     gen = SurvivalDataGenerator(seed=42)
-    # Using 'non_proportional' to challenge baselines
     obs_m, cen_m, true_m, covariates, hz = gen.generate_mixed_hazard_data(
         SAMPLE_SIZE, censoring_rate=0.4, covariate_effect_type='non_proportional'
     )
-    # Ensure covariates has correct shape for model (N, num_covariates)
-    covariates = covariates.reshape(-1, NUM_COVARIATES) 
+    covariates = covariates.reshape(-1, NUM_COVARIATES)
     print(f"Mixed: {len(obs_m)} samples, {100 * np.mean(cen_m):.1f}% censored")
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
 
     print("\n2. Training SurF model (with covariate awareness)...")
-    # Pass num_covariates to the model
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    # Pass covariates to the trainer for training
     trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=200, alpha=1, batch_size=128, log_interval=50)
     trainer.plot_training_history()
 
-    # Load best model
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
 
     print("\n3. Analysis: SurF (Conditional S(t) and Sample Generation)...")
     analyzer = SurFToyAnalyzer(model, device=device, save_dir=out)
-    # plot_comprehensive_analysis will now use covariates for sampling and for plotting S(t) at x=0
     generated_samples, true_survival_at_x0, predicted_survival_at_x0 = analyzer.plot_comprehensive_analysis(
         obs_m, cen_m, true_m, covariates, hz, gen, n_samples=SAMPLE_SIZE, mode='velocity'
     )
 
-    t_grid = np.linspace(0.1, max(true_m.max(), obs_m.max()), 100) # Adjust max time for t_grid
+    t_grid = np.linspace(0.1, max(true_m.max(), obs_m.max()), 100)
 
     print("\n4. Baseline model comparison & sample distributions...")
     df_metrics, surf_s_x0, cox_s_x0, rsf_s_x0, surf_s_x1, cox_s_x1, rsf_s_x1 = analyzer.compare_with_baselines_and_samples(
