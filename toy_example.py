@@ -540,8 +540,10 @@ class SurFToyTrainer:
         axes[1].plot(epochs, surv); axes[1].set(title='Survival Loss', xlabel='Epoch', ylabel='Loss')
         axes[2].plot(epochs, tot); axes[2].set(title='Total Loss', xlabel='Epoch', ylabel='Loss')
         plt.tight_layout()
-        path = os.path.join(self.save_dir, 'training_history.png')
-        plt.savefig(path, dpi=150)
+        path_png = os.path.join(self.save_dir, 'training_history.png')
+        path_svg = os.path.join(self.save_dir, 'training_history.svg')
+        plt.savefig(path_png, dpi=150)
+        plt.savefig(path_svg)
         plt.show()
 
 
@@ -787,6 +789,7 @@ class SurFToyAnalyzer:
         
         plt.tight_layout()
         plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.png'), dpi=150, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.svg'))
         plt.show()
         
         # Print summary statistics
@@ -1052,6 +1055,7 @@ class SurFToyAnalyzer:
 
         plt.tight_layout()
         plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.png'), dpi=150)
+        plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.svg'))
         plt.show()
 
         # --- Plotting Sample Distributions ---
@@ -1086,6 +1090,7 @@ class SurFToyAnalyzer:
 
         plt.tight_layout()
         plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.png'), dpi=150)
+        plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.svg'))
         plt.show()
 
         return (metrics_df,
@@ -1114,7 +1119,7 @@ if __name__ == '__main__':
     print("\n2. Training SurF model (with covariate awareness)...")
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=200, alpha=1, batch_size=128, log_interval=50)
+    trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=2000, alpha=1, batch_size=128, log_interval=500)
     trainer.plot_training_history()
 
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
