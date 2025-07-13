@@ -269,7 +269,7 @@ class SurFToyTrainer:
         self.device = device
         self.save_dir = save_dir
         os.makedirs(save_dir, exist_ok=True)
-        self.optimizer = optim.Adam(model.parameters(), lr=2e-4)
+        self.optimizer = optim.AdamW(model.parameters(), lr=2e-4)
         self.best_loss = float('inf')
         self.train_history = {'epoch': [], 'cfm_loss': [], 'survival_loss': [], 'total_loss': []}
 
@@ -526,9 +526,11 @@ class SurFToyTrainer:
             self.train_history['total_loss'].append(l_tot)
             if l_tot < self.best_loss:
                 self.best_loss = l_tot
+                self.best_loss_cfm = l_cfm
+                self.best_loss_surv = l_surv
                 torch.save(self.model.state_dict(), os.path.join(self.save_dir, 'best_model.pth'))
             if ep % log_interval == 0:
-                print(f"Epoch {ep:4d} — CFM: {l_cfm:.4f}  Surv: {l_surv:.4f}  Total: {l_tot:.4f}  (best: {self.best_loss:.4f})")
+                print(f"Epoch {ep:4d} — CFM: {l_cfm:.4f}  Surv: {l_surv:.4f}  Total: {l_tot:.4f}  (best: {self.best_loss:.4f},cfm:{self.best_loss_cfm:.4f},surv:{self.best_loss_surv:.4f})")
 
     def plot_training_history(self):
         epochs = self.train_history['epoch']
@@ -1119,7 +1121,7 @@ if __name__ == '__main__':
     print("\n2. Training SurF model (with covariate awareness)...")
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=2000, alpha=1, batch_size=128, log_interval=500)
+    trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=500, alpha=2, batch_size=256, log_interval=100)
     trainer.plot_training_history()
 
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
