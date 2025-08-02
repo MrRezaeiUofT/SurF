@@ -160,22 +160,7 @@ loss = model.compute_loss(
 
 ## 📈 Performance
 
-| Dataset | Model | FID Score | Training Time |
-|---------|-------|-----------|---------------|
-| MNIST | SurF | 2.34 | 2.5h |
-| NYC Taxi | SurF | 1.87 | 4.2h |
-
----
-
-## 🤝 Contributing
-
-We welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details.
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+[TODO]
 
 ---
 
@@ -185,10 +170,10 @@ If you use SurF in your research, please cite our paper:
 
 ```bibtex
 @article{surf2024,
-  title={SurF: A Unified Framework for Survival-Aware Generative Modeling via Time Rescaling and Flow Matching},
-  author={Your Name and Co-authors},
+  title={SurF: A Conditional Flow Matching Survival Analysis Frameworkg},
+  author={ Name and Co-authors},
   journal={arXiv preprint},
-  year={2024}
+  year={2025}
 }
 ```
 
