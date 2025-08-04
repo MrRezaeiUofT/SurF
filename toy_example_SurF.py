@@ -21,6 +21,44 @@ from sksurv.ensemble import RandomSurvivalForest
 from sksurv.util import Surv
 from lifelines.utils import concordance_index
 from sklearn.metrics import brier_score_loss
+from matplotlib.ticker import AutoMinorLocator, MultipleLocator
+import matplotlib.patches as mpatches
+
+# Set global style parameters
+plt.rcParams.update({
+    'font.size': 12,
+    'axes.titlesize': 16,
+    'axes.labelsize': 14,
+    'xtick.labelsize': 12,
+    'ytick.labelsize': 12,
+    'legend.fontsize': 11,
+    'figure.titlesize': 18,
+    'lines.linewidth': 2.5,
+    'lines.markersize': 8,
+    'grid.alpha': 0.3,
+    'grid.linestyle': '--',
+    'axes.grid': True,
+    'axes.axisbelow': True,
+    'figure.facecolor': 'white',
+    'axes.facecolor': 'white',
+    'savefig.dpi': 300,
+    'savefig.bbox': 'tight',
+    'savefig.facecolor': 'white'
+})
+
+# Define a professional color palette
+COLORS = {
+    'true': '#2E7D32',  # Dark green
+    'predicted': '#D32F2F',  # Dark red
+    'generated': '#7B1FA2',  # Dark purple
+    'events': '#1976D2',  # Dark blue
+    'censored': '#F57C00',  # Dark orange
+    'kmf': '#00796B',  # Teal
+    'cox': '#303F9F',  # Indigo
+    'rsf': '#C2185B',  # Pink
+    'initial': '#FBC02D',  # Amber
+    'surf': '#D32F2F'  # Dark red (same as predicted)
+}
 # Set style for better plots
 plt.style.use('seaborn-v0_8-whitegrid')
 sns.set_palette("husl")
@@ -533,19 +571,56 @@ class SurFToyTrainer:
                 print(f"Epoch {ep:4d} — CFM: {l_cfm:.4f}  Surv: {l_surv:.4f}  Total: {l_tot:.4f}  (best: {self.best_loss:.4f},cfm:{self.best_loss_cfm:.4f},surv:{self.best_loss_surv:.4f})")
 
     def plot_training_history(self):
+        """Enhanced training history plot with better aesthetics"""
         epochs = self.train_history['epoch']
         cfm = self.train_history['cfm_loss']
         surv = self.train_history['survival_loss']
         tot = self.train_history['total_loss']
-        fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-        axes[0].plot(epochs, cfm); axes[0].set(title='CFM Loss', xlabel='Epoch', ylabel='Loss')
-        axes[1].plot(epochs, surv); axes[1].set(title='Survival Loss', xlabel='Epoch', ylabel='Loss')
-        axes[2].plot(epochs, tot); axes[2].set(title='Total Loss', xlabel='Epoch', ylabel='Loss')
+        
+        fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+        fig.suptitle('Training History', fontsize=18, fontweight='bold', y=1.02)
+        
+        # CFM Loss
+        axes[0].plot(epochs, cfm, color=COLORS['predicted'], linewidth=2.5, alpha=0.9)
+        axes[0].set_title('CFM Loss', fontweight='bold', pad=10)
+        axes[0].set_xlabel('Epoch', fontweight='bold')
+        axes[0].set_ylabel('Loss', fontweight='bold')
+        axes[0].set_yscale('log')
+        axes[0].grid(True, alpha=0.3, linestyle='--')
+        axes[0].xaxis.set_minor_locator(AutoMinorLocator())
+        
+        # Survival Loss
+        axes[1].plot(epochs, surv, color=COLORS['events'], linewidth=2.5, alpha=0.9)
+        axes[1].set_title('Survival Loss', fontweight='bold', pad=10)
+        axes[1].set_xlabel('Epoch', fontweight='bold')
+        axes[1].set_ylabel('Loss', fontweight='bold')
+        axes[1].set_yscale('log')
+        axes[1].grid(True, alpha=0.3, linestyle='--')
+        axes[1].xaxis.set_minor_locator(AutoMinorLocator())
+        
+        # Total Loss
+        axes[2].plot(epochs, tot, color=COLORS['generated'], linewidth=2.5, alpha=0.9)
+        axes[2].set_title('Total Loss', fontweight='bold', pad=10)
+        axes[2].set_xlabel('Epoch', fontweight='bold')
+        axes[2].set_ylabel('Loss', fontweight='bold')
+        axes[2].set_yscale('log')
+        axes[2].grid(True, alpha=0.3, linestyle='--')
+        axes[2].xaxis.set_minor_locator(AutoMinorLocator())
+        
+        # Add best loss annotation
+        best_epoch = epochs[np.argmin(tot)]
+        axes[2].axvline(x=best_epoch, color='gray', linestyle=':', alpha=0.7)
+        axes[2].annotate(f'Best: {self.best_loss:.4f}', 
+                        xy=(best_epoch, self.best_loss),
+                        xytext=(best_epoch + 10, self.best_loss * 1.2),
+                        arrowprops=dict(arrowstyle='->', color='gray', alpha=0.7),
+                        fontsize=10, ha='left')
+        
         plt.tight_layout()
         path_png = os.path.join(self.save_dir, 'training_history.png')
         path_svg = os.path.join(self.save_dir, 'training_history.svg')
-        plt.savefig(path_png, dpi=150)
-        plt.savefig(path_svg)
+        plt.savefig(path_png, dpi=300, bbox_inches='tight')
+        plt.savefig(path_svg, bbox_inches='tight')
         plt.show()
 
 
@@ -710,452 +785,605 @@ class SurFToyAnalyzer:
                                    observed: np.ndarray,
                                    censored: np.ndarray,
                                    true_times: np.ndarray,
-                                   covariates: np.ndarray, # Added covariates
+                                   covariates: np.ndarray,
                                    hazard_func: callable,
                                    data_generator: SurvivalDataGenerator,
                                    n_samples: int = 1000,
                                    mode: str = 'velocity'):
-        """
-        Comprehensive analysis with 4 key plots:
-        1. Initial data distribution (observed vs true times)
-        2. True vs predicted survival functions
-        3. Generated samples comparison
-        4. Sampling process visualization
-        """
+        """Enhanced comprehensive analysis with improved visualizations"""
         
-        # Generate samples using the model, conditioned on a sample of covariates
-        # For a representative sample, we might use a random subset of original covariates
-        sample_indices = np.random.choice(len(covariates), n_samples, replace=True) # Changed to replace=True to handle small sample_size vs n_samples
+        # Generate samples
+        sample_indices = np.random.choice(len(covariates), n_samples, replace=True)
         covariates_for_sampling = covariates[sample_indices]
         
         print("Generating samples from learned model...")
         generated_samples = self.sample_ode_method(n_samples, covariates=covariates_for_sampling, mode=mode)
         
-        # Create time grid for survival function comparison
+        # Create time grid
         t_max = max(np.max(true_times), np.max(observed), np.max(generated_samples))
         t_grid = np.linspace(0.1, t_max, 100)
         
-        # Get true and predicted survival functions for a specific covariate value (e.g., x=0.0)
-        x_val_for_plots = 0.0 # Standard covariate value for plotting S(t)
+        # Get survival functions
+        x_val_for_plots = 0.0
         true_survival = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=x_val_for_plots)
         predicted_survival = self.get_learned_survival_function(t_grid, x_val=x_val_for_plots)
         
-        # Create the comprehensive plot
-        fig, axes = plt.subplots(2, 2,sharex=True, figsize=(15, 12))
+        # Create figure with better layout
+        fig = plt.figure(figsize=(20, 14))
+        fig.suptitle('Comprehensive SurF Model Analysis', fontsize=20, fontweight='bold', y=0.98)
         
-        # Plot 1: Initial data distribution
+        # Create GridSpec for better control
+        gs = fig.add_gridspec(2, 2, hspace=0.3, wspace=0.25, 
+                             left=0.08, right=0.95, top=0.93, bottom=0.08)
+        
+        axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
+        
+        # Plot 1: Initial data distribution with improved styling
         events = observed[censored == 0]
         censored_times = observed[censored == 1]
         
-        axes[0, 0].hist(true_times, bins=50, alpha=0.6, density=True, label='True Times', color='green')
-        axes[0, 0].hist(events, bins=50, alpha=0.6, density=True, label='Observed Events', color='blue')
-        axes[0, 0].hist(censored_times, bins=50, alpha=0.6, density=True, label='Censored Times', color='red')
-        axes[0, 0].set_title('Initial Data Distribution')
-        axes[0, 0].set_xlabel('Time')
-        axes[0, 0].set_ylabel('Density')
-        axes[0, 0].legend()
-        axes[0, 0].set_yscale('log')
+        # Use KDE for smoother distributions
+        from scipy.stats import gaussian_kde
         
-        # Plot 2: True vs Predicted Survival Functions
-        axes[0, 1].plot(t_grid, true_survival, 'g-', linewidth=2, label=f'True S(t) (x={x_val_for_plots})')
-        axes[0, 1].plot(t_grid, predicted_survival, 'r--', linewidth=2, label=f'Predicted S(t) (x={x_val_for_plots})')
+        # Create histogram data
+        bins = np.linspace(0, t_max, 50)
         
-        # Add Kaplan-Meier estimator (overall, not conditional on x)
+        # Plot histograms with transparency
+        n1, _, _ = axes[0].hist(true_times, bins=bins, alpha=0.5, density=True, 
+                               label=f'True Times (n={len(true_times)})', 
+                               color=COLORS['true'], edgecolor='black', linewidth=0.5)
+        n2, _, _ = axes[0].hist(events, bins=bins, alpha=0.5, density=True, 
+                               label=f'Observed Events (n={len(events)})', 
+                               color=COLORS['events'], edgecolor='black', linewidth=0.5)
+        n3, _, _ = axes[0].hist(censored_times, bins=bins, alpha=0.5, density=True, 
+                               label=f'Censored (n={len(censored_times)})', 
+                               color=COLORS['censored'], edgecolor='black', linewidth=0.5)
+        
+        # Add KDE overlays for smoother visualization
+        if len(true_times) > 10:
+            kde_true = gaussian_kde(true_times)
+            kde_x = np.linspace(0, t_max, 200)
+            axes[0].plot(kde_x, kde_true(kde_x), color=COLORS['true'], 
+                        linewidth=2.5, linestyle='-', alpha=0.8)
+        
+        axes[0].set_title('Data Distribution Overview', fontsize=16, fontweight='bold', pad=15)
+        axes[0].set_xlabel('Time', fontsize=14, fontweight='bold')
+        axes[0].set_ylabel('Density', fontsize=14, fontweight='bold')
+        axes[0].set_yscale('log')
+        axes[0].set_ylim(bottom=1e-4, top=1000)
+        axes[0].legend(loc='upper right', frameon=True, fancybox=True, shadow=True)
+        axes[0].grid(True, alpha=0.3, linestyle='--')
+        
+        # Add censoring rate annotation
+        censor_rate = 100 * np.mean(censored)
+        axes[0].text(0.02, 0.95, f'Censoring Rate: {censor_rate:.1f}%', 
+                    transform=axes[0].transAxes, fontsize=12, 
+                    bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8),
+                    verticalalignment='top')
+        
+        # Plot 2: Survival functions with confidence bands
+        axes[1].plot(t_grid, true_survival, color=COLORS['true'], linewidth=3, 
+                    label=f'True S(t|x={x_val_for_plots})', linestyle='-')
+        axes[1].plot(t_grid, predicted_survival, color=COLORS['predicted'], linewidth=3, 
+                    label=f'SurF S(t|x={x_val_for_plots})', linestyle='--')
+        
+        # Add Kaplan-Meier
+        from lifelines import KaplanMeierFitter
         kmf = KaplanMeierFitter()
         kmf.fit(observed, event_observed=(1 - censored))
-        axes[0, 1].plot(kmf.timeline, kmf.survival_function_, 'b:', linewidth=2, label='Kaplan-Meier (Overall)')
+        axes[1].plot(kmf.timeline, kmf.survival_function_, color=COLORS['kmf'], 
+                    linewidth=2.5, label='Kaplan-Meier', linestyle=':')
         
-        axes[0, 1].set_title('Survival Function Comparison')
-        axes[0, 1].set_xlabel('Time')
-        axes[0, 1].set_ylabel('S(t)')
-        axes[0, 1].legend()
-        axes[0, 1].grid(True, alpha=0.3)
+        # Add shaded region between true and predicted
+        axes[1].fill_between(t_grid, true_survival, predicted_survival, 
+                           alpha=0.2, color='gray', label='Prediction Error')
         
-        # Plot 3: Generated Samples vs Ground Truth
-        axes[1, 0].hist(true_times, bins=50, alpha=0.6, density=True, label='True Times', color='green')
-        axes[1, 0].hist(generated_samples, bins=50, alpha=0.6, density=True, label='Generated Samples', color='purple')
-        axes[1, 0].set_title('Generated Samples vs Ground Truth')
-        axes[1, 0].set_xlabel('Time')
-        axes[1, 0].set_ylabel('Density')
-        axes[1, 0].legend()
-        axes[1, 0].set_yscale('log')
+        axes[1].set_title('Survival Function Comparison', fontsize=16, fontweight='bold', pad=15)
+        axes[1].set_xlabel('Time', fontsize=14, fontweight='bold')
+        axes[1].set_ylabel('Survival Probability S(t)', fontsize=14, fontweight='bold')
+        axes[1].set_ylim(-0.05, 1.05)
+        axes[1].legend(loc='lower left', frameon=True, fancybox=True, shadow=True)
+        axes[1].grid(True, alpha=0.3, linestyle='--')
         
-        # Plot 4: Sampling Process - Initial Distribution (Exponential)
-        exp_samples = np.random.exponential(1.0, n_samples)
-        axes[1, 1].hist(exp_samples, bins=50, alpha=0.6, density=True, label='Initial Exp(1)', color='orange')
-        axes[1, 1].set_title('Initial Sampling Distribution')
-        axes[1, 1].set_xlabel('Value')
-        axes[1, 1].set_ylabel('Density')
-        axes[1, 1].legend()
-        axes[1, 1].set_yscale('log')
+        # Add MAE annotation
+        mae_survival = np.mean(np.abs(true_survival - predicted_survival))
+        axes[1].text(0.98, 0.95, f'MAE: {mae_survival:.4f}', 
+                    transform=axes[1].transAxes, fontsize=12, 
+                    bbox=dict(boxstyle='round', facecolor='lightblue', alpha=0.8),
+                    verticalalignment='top', horizontalalignment='right')
+        
+        # Plot 3: Generated samples comparison
+        bins_gen = np.linspace(0, t_max, 50)
+        
+        axes[2].hist(true_times, bins=bins_gen, alpha=0.5, density=True, 
+                    label=f'True Distribution', color=COLORS['true'], 
+                    edgecolor='black', linewidth=0.5)
+        axes[2].hist(generated_samples, bins=bins_gen, alpha=0.5, density=True, 
+                    label=f'Generated Samples', color=COLORS['generated'], 
+                    edgecolor='black', linewidth=0.5)
+        
+        # Add KDE overlays
+        if len(generated_samples) > 10:
+            kde_gen = gaussian_kde(generated_samples)
+            kde_x = np.linspace(0, t_max, 200)
+            axes[2].plot(kde_x, kde_gen(kde_x), color=COLORS['generated'], 
+                        linewidth=2.5, linestyle='-', alpha=0.8)
+        
+        axes[2].set_title('Generated vs True Distribution', fontsize=16, fontweight='bold', pad=15)
+        axes[2].set_xlabel('Time', fontsize=14, fontweight='bold')
+        axes[2].set_ylabel('Density', fontsize=14, fontweight='bold')
+        axes[2].set_yscale('log')
+        axes[2].set_ylim(bottom=1e-4, top=1000)
+        axes[2].legend(loc='upper right', frameon=True, fancybox=True, shadow=True)
+        axes[2].grid(True, alpha=0.3, linestyle='--')
+        
+        # Add KL divergence or other metric if needed
+        mean_diff = np.abs(np.mean(generated_samples) - np.mean(true_times))
+        std_diff = np.abs(np.std(generated_samples) - np.std(true_times))
+        axes[2].text(0.02, 0.95, f'Mean Diff: {mean_diff:.3f}\nStd Diff: {std_diff:.3f}', 
+                    transform=axes[2].transAxes, fontsize=11, 
+                    bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.8),
+                    verticalalignment='top')
+        
+        # Plot 4: Flow visualization
+        exp_samples = np.random.exponential(1.0, min(1000, n_samples))
+        
+        axes[3].hist(exp_samples, bins=50, alpha=0.6, density=True, 
+                    label='Initial: Exp(1)', color=COLORS['initial'], 
+                    edgecolor='black', linewidth=0.5)
+        
+        # Add theoretical exponential curve
+        x_exp = np.linspace(0, np.max(exp_samples), 200)
+        axes[3].plot(x_exp, np.exp(-x_exp), color='black', linewidth=2.5, 
+                    linestyle='--', alpha=0.7, label='Theoretical Exp(1)')
+        
+        axes[3].set_title('Flow Starting Distribution', fontsize=16, fontweight='bold', pad=15)
+        axes[3].set_xlabel('Value', fontsize=14, fontweight='bold')
+        axes[3].set_ylabel('Density', fontsize=14, fontweight='bold')
+        axes[3].set_yscale('log')
+        axes[3].set_ylim(bottom=1e-4, top=1000)
+        axes[3].legend(loc='upper right', frameon=True, fancybox=True, shadow=True)
+        axes[3].grid(True, alpha=0.3, linestyle='--')
+        
+        # Add flow annotation
+        axes[3].annotate('', xy=(np.mean(generated_samples), 0.1), 
+                        xytext=(1.0, 0.5),
+                        arrowprops=dict(arrowstyle='->', color='red', lw=3, alpha=0.7))
+        axes[3].text(np.mean([1.0, np.mean(generated_samples)]), 0.3, 
+                    'Flow\nTransformation', fontsize=12, ha='center', 
+                    bbox=dict(boxstyle='round', facecolor='yellow', alpha=0.7))
         
         plt.tight_layout()
-        plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.png'), dpi=150, bbox_inches='tight')
-        plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.svg'))
+        plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.png'), dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'comprehensive_analysis.svg'), bbox_inches='tight')
         plt.show()
         
-        # Print summary statistics
-        print("\n" + "="*60)
-        print("ANALYSIS SUMMARY")
-        print("="*60)
-        print(f"Dataset size: {len(observed)} samples")
-        print(f"Censoring rate: {100 * np.mean(censored):.1f}%")
-        print(f"Events: {len(events)}, Censored: {len(censored_times)}")
-        print("\nDistribution Statistics:")
-        print(f"True times    - Mean: {np.mean(true_times):.3f}, Std: {np.std(true_times):.3f}")
-        print(f"Observed      - Mean: {np.mean(observed):.3f}, Std: {np.std(observed):.3f}")
-        print(f"Generated     - Mean: {np.mean(generated_samples):.3f}, Std: {np.std(generated_samples):.3f}")
+        # Print enhanced summary statistics
+        print("\n" + "="*70)
+        print("COMPREHENSIVE ANALYSIS SUMMARY")
+        print("="*70)
+        print(f"{'Metric':<30} {'Value':>15}")
+        print("-"*70)
+        print(f"{'Dataset size':<30} {len(observed):>15,}")
+        print(f"{'Censoring rate':<30} {100 * np.mean(censored):>14.1f}%")
+        print(f"{'Events':<30} {len(events):>15,}")
+        print(f"{'Censored':<30} {len(censored_times):>15,}")
+        print("\n" + "-"*70)
+        print(f"{'Distribution':<30} {'Mean':>15} {'Std':>15}")
+        print("-"*70)
+        print(f"{'True times':<30} {np.mean(true_times):>15.3f} {np.std(true_times):>15.3f}")
+        print(f"{'Observed':<30} {np.mean(observed):>15.3f} {np.std(observed):>15.3f}")
+        print(f"{'Generated':<30} {np.mean(generated_samples):>15.3f} {np.std(generated_samples):>15.3f}")
+        print("-"*70)
+        print(f"{'Survival Function MAE':<30} {mae_survival:>15.6f}")
+        print("="*70)
         
-        # Compute survival function errors for the plotted x_val
-        mae_survival = np.mean(np.abs((true_survival - predicted_survival)))
-        print(f"\nSurvival Function MAE (for x={x_val_for_plots}): {mae_survival:.6f}")
-        
-        return generated_samples, true_survival, predicted_survival 
-    
+        return generated_samples, true_survival, predicted_survival
+
     def compare_with_baselines_and_samples(self,
-                                            observed: np.ndarray,
-                                            censored: np.ndarray,
-                                            true_times: np.ndarray,
-                                            covariates: np.ndarray,
-                                            data_generator: SurvivalDataGenerator,
-                                            hazard_func: Callable,
-                                            t_grid: np.ndarray,
-                                            n_samples: int = 1000,
-                                            mode: str = 'velocity'):
-            """
-            Compare SurF, CoxPH, and RSF models on survival prediction and sample distributions
-            for covariate values x=0, x=0.5, and x=1. Returns metrics table and sampled distributions.
-            """
-            df = pd.DataFrame({
-                'time': observed,
-                'event': 1 - censored,
-                'covariate': covariates.flatten()
+                                      observed: np.ndarray,
+                                      censored: np.ndarray,
+                                      true_times: np.ndarray,
+                                      covariates: np.ndarray,
+                                      data_generator: SurvivalDataGenerator,
+                                      hazard_func: Callable,
+                                      t_grid: np.ndarray,
+                                      n_samples: int = 1000,
+                                      mode: str = 'velocity'):
+        """Enhanced baseline comparison with improved visualizations"""
+        
+        # Set up data
+        import pandas as pd
+        from lifelines import CoxPHFitter
+        from sksurv.ensemble import RandomSurvivalForest
+        from sksurv.util import Surv
+        from lifelines.utils import concordance_index
+        from sklearn.metrics import brier_score_loss
+        
+        df = pd.DataFrame({
+            'time': observed,
+            'event': 1 - censored,
+            'covariate': covariates.flatten()
+        })
+
+        # --- Baseline models ---
+        cox = CoxPHFitter()
+        cox.fit(df, duration_col='time', event_col='event')
+
+        X_rsf = df[['covariate']].values
+        y_rsf = Surv.from_arrays(event=(df['event']).astype(bool), time=df['time'])
+        rsf = RandomSurvivalForest(n_estimators=100, random_state=42)
+        rsf.fit(X_rsf, y_rsf)
+
+        metrics = []
+        results = {}
+
+        # Variables to store survival curves and samples
+        surf_predicted_x0, surf_predicted_x05, surf_predicted_x1 = None, None, None
+        cox_surv_x0, cox_surv_x05, cox_surv_x1 = None, None, None
+        rsf_surv_x0, rsf_surv_x05, rsf_surv_x1 = None, None, None
+        rsf_times_x0, rsf_times_x05, rsf_times_x1 = None, None, None
+        
+        surf_samples_x0, surf_samples_x05, surf_samples_x1 = None, None, None
+        cox_samples_x0, cox_samples_x05, cox_samples_x1 = None, None, None
+        rsf_samples_x0, rsf_samples_x05, rsf_samples_x1 = None, None, None
+        
+        # Filter true times for each covariate value
+        true_times_x0 = true_times[np.abs(covariates.flatten()) < 0.25]
+        true_times_x05 = true_times[np.abs(covariates.flatten() - 0.5) < 0.25]
+        true_times_x1 = true_times[np.abs(covariates.flatten() - 1.0) < 0.25]
+
+        for x_val in [0.0, 0.5, 1.0]:
+            label = f"(x={x_val})"
+
+            # True survival
+            true_s = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=x_val)
+
+            # SurF
+            surf_s = self.get_learned_survival_function(t_grid, x_val=x_val)
+
+            # CoxPH
+            cox_df = pd.DataFrame({'covariate': [x_val]})
+            cox_s = cox.predict_survival_function(cox_df, times=t_grid).values.flatten()
+
+            # RSF
+            rsf_fn = rsf.predict_survival_function(np.array([[x_val]]))[0]
+            rsf_s_interp = np.interp(t_grid, rsf_fn.x, rsf_fn.y)
+
+            # Store for plotting
+            if x_val == 0.0:
+                surf_predicted_x0 = surf_s
+                cox_surv_x0 = cox_s
+                rsf_surv_x0 = rsf_fn.y
+                rsf_times_x0 = rsf_fn.x
+            elif x_val == 0.5:
+                surf_predicted_x05 = surf_s
+                cox_surv_x05 = cox_s
+                rsf_surv_x05 = rsf_fn.y
+                rsf_times_x05 = rsf_fn.x
+            else:
+                surf_predicted_x1 = surf_s
+                cox_surv_x1 = cox_s
+                rsf_surv_x1 = rsf_fn.y
+                rsf_times_x1 = rsf_fn.x
+
+            # MAE/MSE
+            metrics.append({
+                'Model': f'SurF {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - surf_s)),
+                'MSE_S(t)': np.mean((true_s - surf_s) ** 2)
+            })
+            metrics.append({
+                'Model': f'CoxPH {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - cox_s)),
+                'MSE_S(t)': np.mean((true_s - cox_s) ** 2)
+            })
+            metrics.append({
+                'Model': f'RSF {label}',
+                'MAE_S(t)': np.mean(np.abs(true_s - rsf_s_interp)),
+                'MSE_S(t)': np.mean((true_s - rsf_s_interp) ** 2)
             })
 
-            # --- Baseline models ---
-            cox = CoxPHFitter()
-            cox.fit(df, duration_col='time', event_col='event')
+            # Sampling
+            cov_samples = np.full((n_samples, 1), x_val)
+            surf_samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
 
-            X_rsf = df[['covariate']].values
-            y_rsf = Surv.from_arrays(event=(df['event']).astype(bool), time=df['time'])
-            rsf = RandomSurvivalForest(n_estimators=100, random_state=42)
-            rsf.fit(X_rsf, y_rsf)
+            # Sample from survival curves for baselines
+            def sample_from_survival(surv_curve, t_points, n_samples):
+                cdf_curve = 1.0 - surv_curve
+                unique_t_points, unique_indices = np.unique(t_points, return_index=True)
+                unique_cdf_curve = cdf_curve[unique_indices]
+                u = np.random.uniform(0, 1, n_samples)
+                samples = np.interp(u, unique_cdf_curve, unique_t_points)
+                return samples
 
-            metrics = []
+            cox_samples = sample_from_survival(cox_s, t_grid, n_samples)
+            rsf_samples = sample_from_survival(rsf_s_interp, t_grid, n_samples)
 
-            results = {}  # to collect samples
+            results[f'surf_s_x{x_val}'] = surf_samples
+            results[f'cox_s_x{x_val}'] = cox_samples
+            results[f'rsf_s_x{x_val}'] = rsf_samples
 
-            # Variables to store survival curves for plotting
-            surf_predicted_x0, surf_predicted_x05, surf_predicted_x1 = None, None, None
-            cox_surv_x0, cox_surv_x05, cox_surv_x1 = None, None, None
-            rsf_surv_x0, rsf_surv_x05, rsf_surv_x1 = None, None, None
-            rsf_times_x0, rsf_times_x05, rsf_times_x1 = None, None, None # RSF survival curve points
+            if x_val == 0.0:
+                surf_samples_x0 = surf_samples
+                cox_samples_x0 = cox_samples
+                rsf_samples_x0 = rsf_samples
+            elif x_val == 0.5:
+                surf_samples_x05 = surf_samples
+                cox_samples_x05 = cox_samples
+                rsf_samples_x05 = rsf_samples
+            else:
+                surf_samples_x1 = surf_samples
+                cox_samples_x1 = cox_samples
+                rsf_samples_x1 = rsf_samples
 
-            # Variables to store samples for plotting
-            surf_samples_x0, surf_samples_x05, surf_samples_x1 = None, None, None
-            cox_samples_x0, cox_samples_x05, cox_samples_x1 = None, None, None
-            rsf_samples_x0, rsf_samples_x05, rsf_samples_x1 = None, None, None
+            # C-index & Integrated Brier Score calculation
+            risk_scores_surf, risk_scores_cox, risk_scores_rsf = [], [], []
+            observed_subset = []
+            event_obs_subset = []
 
-            for x_val in [0.0, 0.5, 1.0]:
-                label = f"(x={x_val})"
+            t_eval_points = np.linspace(0.1, np.percentile(t_grid, 90), 10)
 
-                # True survival
-                true_s = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=x_val)
+            for i in range(len(observed)):
+                x_i = covariates[i, 0]
+                if abs(x_i - x_val) > 0.25:
+                    continue
+                t_i = observed[i]
 
-                # SurF
-                surf_s = self.get_learned_survival_function(t_grid, x_val=x_val)
+                observed_subset.append(t_i)
+                event_obs_subset.append(1 - censored[i])
 
-                # CoxPH
-                cox_df = pd.DataFrame({'covariate': [x_val]})
-                cox_s = cox.predict_survival_function(cox_df, times=t_grid).values.flatten()
+                # SurF risk
+                s_t_surf = self.get_learned_survival_function(np.array([t_i]), x_val=x_i)[0]
+                risk_scores_surf.append(1 - s_t_surf)
+
+                # Cox
+                df_xi = pd.DataFrame({'covariate': [x_i]})
+                s_t_cox = cox.predict_survival_function(df_xi, times=[t_i]).values.flatten()[0]
+                risk_scores_cox.append(1 - s_t_cox)
 
                 # RSF
-                rsf_fn = rsf.predict_survival_function(np.array([[x_val]]))[0]
-                # RSF directly gives (time, survival) pairs, so we need to store them for plotting
-                rsf_s_interp = np.interp(t_grid, rsf_fn.x, rsf_fn.y)
+                rsf_fn_xi = rsf.predict_survival_function(np.array([[x_i]]))[0]
+                s_t_rsf = np.interp(t_i, rsf_fn_xi.x, rsf_fn_xi.y)
+                risk_scores_rsf.append(1 - s_t_rsf)
 
+            observed_subset = np.array(observed_subset)
+            event_obs_subset = np.array(event_obs_subset)
 
-                # Store for plotting
-                if x_val == 0.0:
-                    surf_predicted_x0 = surf_s
-                    cox_surv_x0 = cox_s
-                    rsf_surv_x0 = rsf_fn.y
-                    rsf_times_x0 = rsf_fn.x
-                elif x_val == 0.5:
-                    surf_predicted_x05 = surf_s
-                    cox_surv_x05 = cox_s
-                    rsf_surv_x05 = rsf_fn.y
-                    rsf_times_x05 = rsf_fn.x
-                else:
-                    surf_predicted_x1 = surf_s
-                    cox_surv_x1 = cox_s
-                    rsf_surv_x1 = rsf_fn.y
-                    rsf_times_x1 = rsf_fn.x
-
-                # MAE/MSE
-                metrics.append({
-                    'Model': f'SurF {label}',
-                    'MAE_S(t)': np.mean(np.abs(true_s - surf_s)),
-                    'MSE_S(t)': np.mean((true_s - surf_s) ** 2)
-                })
-                metrics.append({
-                    'Model': f'CoxPH {label}',
-                    'MAE_S(t)': np.mean(np.abs(true_s - cox_s)),
-                    'MSE_S(t)': np.mean((true_s - cox_s) ** 2)
-                })
-                metrics.append({
-                    'Model': f'RSF {label}',
-                    'MAE_S(t)': np.mean(np.abs(true_s - rsf_s_interp)), # Use interpolated RSF for metrics
-                    'MSE_S(t)': np.mean((true_s - rsf_s_interp) ** 2)
-                })
-
-                # Sampling
-                cov_samples = np.full((n_samples, 1), x_val)
-                surf_samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
-
-                # Sample from survival curves for baselines
-                def sample_from_survival(surv_curve, t_points, n_samples):
-                    cdf_curve = 1.0 - surv_curve
-                    # Ensure CDF is strictly increasing for interpolation (might not always be for noisy curves)
-                    # Remove duplicate time points if any
-                    unique_t_points, unique_indices = np.unique(t_points, return_index=True)
-                    unique_cdf_curve = cdf_curve[unique_indices]
-
-                    # Ensure cdf_curve is sorted and has no plateaus that would cause issues with interp
-                    # A common way to handle non-monotonicity is to ensure values are unique before interp
-                    # For sampling, ensure cdf_curve is non-decreasing. If it's not, interp might fail.
-                    # Here, assuming ideal, monotonic survival curves.
-                    u = np.random.uniform(0, 1, n_samples)
-                    samples = np.interp(u, unique_cdf_curve, unique_t_points)
-                    return samples
-
-                cox_samples = sample_from_survival(cox_s, t_grid, n_samples)
-                rsf_samples = sample_from_survival(rsf_s_interp, t_grid, n_samples) # Use interpolated RSF for sampling
-
-                results[f'surf_s_x{x_val}'] = surf_samples
-                results[f'cox_s_x{x_val}'] = cox_samples
-                results[f'rsf_s_x{x_val}'] = rsf_samples
-
-                if x_val == 0.0:
-                    surf_samples_x0 = surf_samples
-                    cox_samples_x0 = cox_samples
-                    rsf_samples_x0 = rsf_samples
-                elif x_val == 0.5:
-                    surf_samples_x05 = surf_samples
-                    cox_samples_x05 = cox_samples
-                    rsf_samples_x05 = rsf_samples
-                else:
-                    surf_samples_x1 = surf_samples
-                    cox_samples_x1 = cox_samples
-                    rsf_samples_x1 = rsf_samples
-
-                # C-index & Integrated Brier Score — per sample
-                risk_scores_surf, risk_scores_cox, risk_scores_rsf = [], [], []
-                
-                observed_subset = []
-                event_obs_subset = []
-
-                # Define time points for IBS calculation
-                t_eval_points = np.linspace(0.1, np.percentile(t_grid, 90), 10)  # 10 time points up to 90th percentile
-
-                for i in range(len(observed)):
-                    x_i = covariates[i, 0]
-                    if abs(x_i - x_val) > 0.25:  # Adjusted tolerance for x=0.5
-                        continue
-                    t_i = observed[i]
-
-                    observed_subset.append(t_i)
-                    event_obs_subset.append(1 - censored[i])
-
-                    # SurF risk
-                    s_t_surf = self.get_learned_survival_function(np.array([t_i]), x_val=x_i)[0]
-                    risk_scores_surf.append(1 - s_t_surf)
-
-                    # Cox
-                    df_xi = pd.DataFrame({'covariate': [x_i]})
-                    s_t_cox = cox.predict_survival_function(df_xi, times=[t_i]).values.flatten()[0]
-                    risk_scores_cox.append(1 - s_t_cox)
-
-                    # RSF
-                    rsf_fn_xi = rsf.predict_survival_function(np.array([[x_i]]))[0]
-                    s_t_rsf = np.interp(t_i, rsf_fn_xi.x, rsf_fn_xi.y)
-                    risk_scores_rsf.append(1 - s_t_rsf)
-
-                observed_subset = np.array(observed_subset)
-                event_obs_subset = np.array(event_obs_subset)
-
-                # Only compute C-index and IBS if there are enough valid samples
-                if len(observed_subset) > 1 and np.sum(event_obs_subset) > 0:
-                    try:
-                        metrics[-3]['C-index'] = concordance_index(observed_subset, risk_scores_surf, event_obs_subset)
-                    except ValueError:
-                        metrics[-3]['C-index'] = np.nan
-                    try:
-                        metrics[-2]['C-index'] = concordance_index(observed_subset, risk_scores_cox, event_obs_subset)
-                    except ValueError:
-                        metrics[-2]['C-index'] = np.nan
-                    try:
-                        metrics[-1]['C-index'] = concordance_index(observed_subset, risk_scores_rsf, event_obs_subset)
-                    except ValueError:
-                        metrics[-1]['C-index'] = np.nan
-
-                    # Calculate Integrated Brier Score (IBS)
-                    def calculate_ibs(model_type, x_val):
-                        brier_scores = []
-                        for t_eval in t_eval_points:
-                            if t_eval >= np.max(observed_subset):
-                                break
-                            
-                            # Get predictions at time t_eval for all subjects
-                            probs_at_t = []
-                            true_events_at_t = []
-                            
-                            for i in range(len(observed_subset)):
-                                x_i = x_val  # Use the current x_val for consistent evaluation
-                                
-                                if model_type == 'surf':
-                                    s_eval = self.get_learned_survival_function(np.array([t_eval]), x_val=x_i)[0]
-                                    probs_at_t.append(1 - s_eval)
-                                elif model_type == 'cox':
-                                    df_xi = pd.DataFrame({'covariate': [x_i]})
-                                    s_eval = cox.predict_survival_function(df_xi, times=[t_eval]).values.flatten()[0]
-                                    probs_at_t.append(1 - s_eval)
-                                elif model_type == 'rsf':
-                                    rsf_fn_xi = rsf.predict_survival_function(np.array([[x_i]]))[0]
-                                    s_eval = np.interp(t_eval, rsf_fn_xi.x, rsf_fn_xi.y)
-                                    probs_at_t.append(1 - s_eval)
-                                
-                                # True event status at time t_eval
-                                true_events_at_t.append(1 if (observed_subset[i] <= t_eval and event_obs_subset[i] == 1) else 0)
-                            
-                            if len(set(true_events_at_t)) > 1:  # Only calculate if there's variation
-                                brier_scores.append(brier_score_loss(true_events_at_t, probs_at_t))
-                        
-                        return np.mean(brier_scores) if brier_scores else np.nan
-
-                    if len(event_obs_subset) > 0:
-                        metrics[-3]['IBS'] = calculate_ibs('surf', x_val)
-                        metrics[-2]['IBS'] = calculate_ibs('cox', x_val)
-                        metrics[-1]['IBS'] = calculate_ibs('rsf', x_val)
-                    else:
-                        metrics[-3]['IBS'] = np.nan
-                        metrics[-2]['IBS'] = np.nan
-                        metrics[-1]['IBS'] = np.nan
-
-                else:
+            # Only compute C-index and IBS if there are enough valid samples
+            if len(observed_subset) > 1 and np.sum(event_obs_subset) > 0:
+                try:
+                    metrics[-3]['C-index'] = concordance_index(observed_subset, risk_scores_surf, event_obs_subset)
+                except ValueError:
                     metrics[-3]['C-index'] = np.nan
+                try:
+                    metrics[-2]['C-index'] = concordance_index(observed_subset, risk_scores_cox, event_obs_subset)
+                except ValueError:
                     metrics[-2]['C-index'] = np.nan
+                try:
+                    metrics[-1]['C-index'] = concordance_index(observed_subset, risk_scores_rsf, event_obs_subset)
+                except ValueError:
                     metrics[-1]['C-index'] = np.nan
+
+                # Calculate Integrated Brier Score (IBS)
+                def calculate_ibs(model_type, x_val):
+                    brier_scores = []
+                    for t_eval in t_eval_points:
+                        if t_eval >= np.max(observed_subset):
+                            break
+                        
+                        probs_at_t = []
+                        true_events_at_t = []
+                        
+                        for i in range(len(observed_subset)):
+                            x_i = x_val
+                            
+                            if model_type == 'surf':
+                                s_eval = self.get_learned_survival_function(np.array([t_eval]), x_val=x_i)[0]
+                                probs_at_t.append(1 - s_eval)
+                            elif model_type == 'cox':
+                                df_xi = pd.DataFrame({'covariate': [x_i]})
+                                s_eval = cox.predict_survival_function(df_xi, times=[t_eval]).values.flatten()[0]
+                                probs_at_t.append(1 - s_eval)
+                            elif model_type == 'rsf':
+                                rsf_fn_xi = rsf.predict_survival_function(np.array([[x_i]]))[0]
+                                s_eval = np.interp(t_eval, rsf_fn_xi.x, rsf_fn_xi.y)
+                                probs_at_t.append(1 - s_eval)
+                            
+                            true_events_at_t.append(1 if (observed_subset[i] <= t_eval and event_obs_subset[i] == 1) else 0)
+                        
+                        if len(set(true_events_at_t)) > 1:
+                            brier_scores.append(brier_score_loss(true_events_at_t, probs_at_t))
+                    
+                    return np.mean(brier_scores) if brier_scores else np.nan
+
+                if len(event_obs_subset) > 0:
+                    metrics[-3]['IBS'] = calculate_ibs('surf', x_val)
+                    metrics[-2]['IBS'] = calculate_ibs('cox', x_val)
+                    metrics[-1]['IBS'] = calculate_ibs('rsf', x_val)
+                else:
                     metrics[-3]['IBS'] = np.nan
                     metrics[-2]['IBS'] = np.nan
                     metrics[-1]['IBS'] = np.nan
+            else:
+                metrics[-3]['C-index'] = np.nan
+                metrics[-2]['C-index'] = np.nan
+                metrics[-1]['C-index'] = np.nan
+                metrics[-3]['IBS'] = np.nan
+                metrics[-2]['IBS'] = np.nan
+                metrics[-1]['IBS'] = np.nan
 
+        metrics_df = pd.DataFrame(metrics)
 
-            metrics_df = pd.DataFrame(metrics)
+        print("\n" + "=" * 60)
+        print("MODEL PERFORMANCE METRICS")
+        print("=" * 60)
+        print(metrics_df.to_string(index=False))
+        print("=" * 60)
 
-            print("\n" + "=" * 60)
-            print("MODEL PERFORMANCE METRICS")
-            print("=" * 60)
-            print(metrics_df.to_string(index=False))
-            print("=" * 60)
+        # Define color palette
+        COLORS = {
+            'true': '#2E7D32',  # Dark green
+            'predicted': '#D32F2F',  # Dark red
+            'generated': '#7B1FA2',  # Dark purple
+            'events': '#1976D2',  # Dark blue
+            'censored': '#F57C00',  # Dark orange
+            'kmf': '#00796B',  # Teal
+            'cox': '#303F9F',  # Indigo
+            'rsf': '#C2185B',  # Pink
+            'initial': '#FBC02D',  # Amber
+            'surf': '#D32F2F'  # Dark red (same as predicted)
+        }
 
-            # --- Plotting Survival Functions ---
-            fig_surv, axes_surv = plt.subplots(1, 3, figsize=(24, 7))
-
-            # Plot for x=0
-            axes_surv[0].plot(t_grid, data_generator.get_true_survival_function(t_grid, hazard_func, x_val=0.0), 'g-', label='True S(t) (x=0)', linewidth=2)
-            axes_surv[0].plot(t_grid, surf_predicted_x0, 'r--', label='SurF S(t) (x=0)', linewidth=2)
-            axes_surv[0].plot(t_grid, cox_surv_x0, 'b-.', label='CoxPH S(t) (x=0)', linewidth=2)
-            axes_surv[0].plot(rsf_times_x0, rsf_surv_x0, 'm:', label='RSF S(t) (x=0)', linewidth=2)
-            axes_surv[0].set_xlabel('Time')
-            axes_surv[0].set_ylabel('Survival Probability')
-            axes_surv[0].set_title('Survival Function Comparison (Covariate x=0)')
-            axes_surv[0].legend()
-            axes_surv[0].grid(True)
-            axes_surv[0].set_ylim(0, 1)
-
-            # Plot for x=0.5
-            axes_surv[1].plot(t_grid, data_generator.get_true_survival_function(t_grid, hazard_func, x_val=0.5), 'g-', label='True S(t) (x=0.5)', linewidth=2)
-            axes_surv[1].plot(t_grid, surf_predicted_x05, 'r--', label='SurF S(t) (x=0.5)', linewidth=2)
-            axes_surv[1].plot(t_grid, cox_surv_x05, 'b-.', label='CoxPH S(t) (x=0.5)', linewidth=2)
-            axes_surv[1].plot(rsf_times_x05, rsf_surv_x05, 'm:', label='RSF S(t) (x=0.5)', linewidth=2)
-            axes_surv[1].set_xlabel('Time')
-            axes_surv[1].set_ylabel('Survival Probability')
-            axes_surv[1].set_title('Survival Function Comparison (Covariate x=0.5)')
-            axes_surv[1].legend()
-            axes_surv[1].grid(True)
-            axes_surv[1].set_ylim(0, 1)
-
-            # Plot for x=1
-            axes_surv[2].plot(t_grid, data_generator.get_true_survival_function(t_grid, hazard_func, x_val=1.0), 'g-', label='True S(t) (x=1)', linewidth=2)
-            axes_surv[2].plot(t_grid, surf_predicted_x1, 'r--', label='SurF S(t) (x=1)', linewidth=2)
-            axes_surv[2].plot(t_grid, cox_surv_x1, 'b-.', label='CoxPH S(t) (x=1)', linewidth=2)
-            axes_surv[2].plot(rsf_times_x1, rsf_surv_x1, 'm:', label='RSF S(t) (x=1)', linewidth=2)
-            axes_surv[2].set_xlabel('Time')
-            axes_surv[2].set_ylabel('Survival Probability')
-            axes_surv[2].set_title('Survival Function Comparison (Covariate x=1)')
-            axes_surv[2].legend()
-            axes_surv[2].grid(True)
-            axes_surv[2].set_ylim(0, 1)
-
-            plt.tight_layout()
-            plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.png'), dpi=150)
-            plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.svg'))
-            plt.show()
-
-            # --- Plotting Sample Distributions ---
-            fig_hist, axes_hist = plt.subplots(1, 3, figsize=(24, 7))
-
-            # Plot for x=0 relevant samples (true and generated)
-            # Filter true times for samples where covariate is near 0
-            true_times_x0 = true_times[np.abs(covariates.flatten()) < 0.25] # Selecting a band around x=0
-
-            axes_hist[0].hist(true_times_x0, bins=50, alpha=0.4, density=True, label='True (x~0)', color='green')
-            axes_hist[0].hist(surf_samples_x0, bins=50, alpha=0.4, density=True, label='SurF (x=0)', color='red')
-            axes_hist[0].hist(cox_samples_x0, bins=50, alpha=0.4, density=True, label='CoxPH (x=0)', color='blue')
-            axes_hist[0].hist(rsf_samples_x0, bins=50, alpha=0.4, density=True, label='RSF (x=0)', color='purple')
-            axes_hist[0].set_xlabel('Time')
-            axes_hist[0].set_ylabel('Density')
-            axes_hist[0].set_title('Sample Distributions (Covariate x=0)')
-            axes_hist[0].legend()
-            axes_hist[0].set_yscale('log') # Use log scale for density to better visualize skewed distributions
-
-            # Plot for x=0.5 relevant samples
-            true_times_x05 = true_times[np.abs(covariates.flatten() - 0.5) < 0.25] # Selecting a band around x=0.5
-
-            axes_hist[1].hist(true_times_x05, bins=50, alpha=0.4, density=True, label='True (x~0.5)', color='green')
-            axes_hist[1].hist(surf_samples_x05, bins=50, alpha=0.4, density=True, label='SurF (x=0.5)', color='red')
-            axes_hist[1].hist(cox_samples_x05, bins=50, alpha=0.4, density=True, label='CoxPH (x=0.5)', color='blue')
-            axes_hist[1].hist(rsf_samples_x05, bins=50, alpha=0.4, density=True, label='RSF (x=0.5)', color='purple')
-            axes_hist[1].set_xlabel('Time')
-            axes_hist[1].set_ylabel('Density')
-            axes_hist[1].set_title('Sample Distributions (Covariate x=0.5)')
-            axes_hist[1].legend()
-            axes_hist[1].set_yscale('log') # Use log scale for density
-
-            # Plot for x=1 relevant samples
-            true_times_x1 = true_times[np.abs(covariates.flatten() - 1.0) < 0.25] # Selecting a band around x=1
-
-            axes_hist[2].hist(true_times_x1, bins=50, alpha=0.4, density=True, label='True (x~1)', color='green')
-            axes_hist[2].hist(surf_samples_x1, bins=50, alpha=0.4, density=True, label='SurF (x=1)', color='red')
-            axes_hist[2].hist(cox_samples_x1, bins=50, alpha=0.4, density=True, label='CoxPH (x=1)', color='blue')
-            axes_hist[2].hist(rsf_samples_x1, bins=50, alpha=0.4, density=True, label='RSF (x=1)', color='purple')
-            axes_hist[2].set_xlabel('Time')
-            axes_hist[2].set_ylabel('Density')
-            axes_hist[2].set_title('Sample Distributions (Covariate x=1)')
-            axes_hist[2].legend()
-            axes_hist[2].set_yscale('log') # Use log scale for density
-
-            plt.tight_layout()
-            plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.png'), dpi=150)
-            plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.svg'))
-            plt.show()
-
-            return (metrics_df,
-                    results['surf_s_x0.0'], results['cox_s_x0.0'], results['rsf_s_x0.0'],
-                    results['surf_s_x0.5'], results['cox_s_x0.5'], results['rsf_s_x0.5'],
-                    results['surf_s_x1.0'], results['cox_s_x1.0'], results['rsf_s_x1.0'])
-
+        # --- Enhanced Survival Function Plots ---
+        fig_surv = plt.figure(figsize=(24, 8))
+        fig_surv.suptitle('Survival Function Comparison Across Covariate Values', 
+                        fontsize=20, fontweight='bold', y=0.98)
+        
+        gs = fig_surv.add_gridspec(1, 3, hspace=0.3, wspace=0.25,
+                                left=0.06, right=0.96, top=0.90, bottom=0.12)
+        axes_surv = [fig_surv.add_subplot(gs[0, i]) for i in range(3)]
+        
+        # Common plotting function for cleaner code
+        def plot_survival_comparison(ax, x_val, true_s, surf_s, cox_s, rsf_times, rsf_surv):
+            # Plot lines with different styles
+            ax.plot(t_grid, true_s, color=COLORS['true'], linewidth=3.5, 
+                label='Ground Truth', linestyle='-', alpha=0.9)
+            ax.plot(t_grid, surf_s, color=COLORS['surf'], linewidth=3, 
+                label='SurF', linestyle='--', alpha=0.9)
+            ax.plot(t_grid, cox_s, color=COLORS['cox'], linewidth=3, 
+                label='Cox PH', linestyle='-.', alpha=0.9)
+            ax.plot(rsf_times, rsf_surv, color=COLORS['rsf'], linewidth=3, 
+                label='RSF', linestyle=':', alpha=0.9)
+            
+            # Add confidence region for true vs predicted
+            ax.fill_between(t_grid, true_s, surf_s, alpha=0.15, color=COLORS['surf'])
+            
+            # Styling
+            ax.set_xlabel('Time', fontsize=14, fontweight='bold')
+            ax.set_ylabel('Survival Probability', fontsize=14, fontweight='bold')
+            ax.set_title(f'Covariate x = {x_val}', fontsize=16, fontweight='bold', pad=12)
+            ax.set_ylim(-0.02, 1.02)
+            ax.set_xlim(0, t_grid[-1])
+            ax.grid(True, alpha=0.3, linestyle='--', linewidth=0.8)
+            ax.axhline(y=0.5, color='gray', linestyle=':', alpha=0.5)
+            
+            # Legend
+            ax.legend(loc='lower left', frameon=True, fancybox=True, 
+                    shadow=True, fontsize=12)
+            
+            # Add performance metrics as text
+            mae_surf = np.mean(np.abs(true_s - surf_s))
+            mae_cox = np.mean(np.abs(true_s - cox_s))
+            mae_rsf = np.mean(np.abs(true_s - np.interp(t_grid, rsf_times, rsf_surv)))
+            
+            metrics_text = f'MAE:\nSurF: {mae_surf:.4f}\nCox: {mae_cox:.4f}\nRSF: {mae_rsf:.4f}'
+            ax.text(0.98, 0.95, metrics_text, transform=ax.transAxes, 
+                fontsize=10, verticalalignment='top', horizontalalignment='right',
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8, edgecolor='gray'))
+        
+        # Plot for each covariate value
+        plot_survival_comparison(axes_surv[0], 0.0, 
+                            data_generator.get_true_survival_function(t_grid, hazard_func, x_val=0.0),
+                            surf_predicted_x0, cox_surv_x0, rsf_times_x0, rsf_surv_x0)
+        
+        plot_survival_comparison(axes_surv[1], 0.5,
+                            data_generator.get_true_survival_function(t_grid, hazard_func, x_val=0.5),
+                            surf_predicted_x05, cox_surv_x05, rsf_times_x05, rsf_surv_x05)
+        
+        plot_survival_comparison(axes_surv[2], 1.0,
+                            data_generator.get_true_survival_function(t_grid, hazard_func, x_val=1.0),
+                            surf_predicted_x1, cox_surv_x1, rsf_times_x1, rsf_surv_x1)
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.png'), 
+                dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'survival_function_comparison_all.svg'), 
+                bbox_inches='tight')
+        plt.show()
+        
+        # --- Enhanced Sample Distribution Plots ---
+        fig_hist = plt.figure(figsize=(24, 8))
+        fig_hist.suptitle('Sample Distribution Comparison Across Models', 
+                        fontsize=20, fontweight='bold', y=0.98)
+        
+        gs = fig_hist.add_gridspec(1, 3, hspace=0.3, wspace=0.25,
+                                left=0.06, right=0.96, top=0.90, bottom=0.12)
+        axes_hist = [fig_hist.add_subplot(gs[0, i]) for i in range(3)]
+        
+        def plot_sample_distributions(ax, x_val, true_times_subset, surf_samples, 
+                                    cox_samples, rsf_samples):
+            # Create bins
+            all_samples = np.concatenate([true_times_subset, surf_samples, 
+                                        cox_samples, rsf_samples])
+            bins = np.linspace(0, np.percentile(all_samples, 95), 40)
+            
+            # Plot histograms
+            ax.hist(true_times_subset, bins=bins, alpha=0.6, density=True, 
+                label=f'True (n={len(true_times_subset)})', color=COLORS['true'], 
+                edgecolor='black', linewidth=0.5)
+            ax.hist(surf_samples, bins=bins, alpha=0.5, density=True, 
+                label='SurF', color=COLORS['surf'], 
+                edgecolor='black', linewidth=0.5)
+            ax.hist(cox_samples, bins=bins, alpha=0.5, density=True, 
+                label='Cox PH', color=COLORS['cox'], 
+                edgecolor='black', linewidth=0.5)
+            ax.hist(rsf_samples, bins=bins, alpha=0.5, density=True, 
+                label='RSF', color=COLORS['rsf'], 
+                edgecolor='black', linewidth=0.5)
+            
+            # Add KDE for smoother comparison
+            from scipy.stats import gaussian_kde
+            kde_x = np.linspace(0, bins[-1], 200)
+            
+            if len(surf_samples) > 10:
+                kde_surf = gaussian_kde(surf_samples)
+                ax.plot(kde_x, kde_surf(kde_x), color=COLORS['surf'], 
+                    linewidth=2.5, linestyle='-', alpha=0.8)
+            
+            # Styling
+            ax.set_xlabel('Time', fontsize=14, fontweight='bold')
+            ax.set_ylabel('Density', fontsize=14, fontweight='bold')
+            ax.set_title(f'Covariate x = {x_val}', fontsize=16, fontweight='bold', pad=12)
+            ax.set_yscale('log')
+            ax.set_ylim(bottom=1e-4, top=1000)
+            ax.grid(True, alpha=0.3, linestyle='--', linewidth=0.8)
+            ax.legend(loc='upper right', frameon=True, fancybox=True, 
+                    shadow=True, fontsize=12)
+            
+            # Add statistics
+            stats_text = (f'Mean±Std:\n'
+                        f'True: {np.mean(true_times_subset):.2f}±{np.std(true_times_subset):.2f}\n'
+                        f'SurF: {np.mean(surf_samples):.2f}±{np.std(surf_samples):.2f}\n'
+                        f'Cox: {np.mean(cox_samples):.2f}±{np.std(cox_samples):.2f}\n'
+                        f'RSF: {np.mean(rsf_samples):.2f}±{np.std(rsf_samples):.2f}')
+            
+            ax.text(0.98, 0.95, stats_text, transform=ax.transAxes, 
+                fontsize=9, verticalalignment='top', horizontalalignment='right',
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8, edgecolor='gray'))
+        
+        # Plot for each covariate value
+        plot_sample_distributions(axes_hist[0], 0.0, true_times_x0,
+                                surf_samples_x0, cox_samples_x0, rsf_samples_x0)
+        
+        plot_sample_distributions(axes_hist[1], 0.5, true_times_x05,
+                                surf_samples_x05, cox_samples_x05, rsf_samples_x05)
+        
+        plot_sample_distributions(axes_hist[2], 1.0, true_times_x1,
+                                surf_samples_x1, cox_samples_x1, rsf_samples_x1)
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.png'), 
+                dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'sample_distribution_comparison_all.svg'), 
+                bbox_inches='tight')
+        plt.show()
+        
+        # Return results as before
+        return (metrics_df,
+                results['surf_s_x0.0'], results['cox_s_x0.0'], results['rsf_s_x0.0'],
+                results['surf_s_x0.5'], results['cox_s_x0.5'], results['rsf_s_x0.5'],
+                results['surf_s_x1.0'], results['cox_s_x1.0'], results['rsf_s_x1.0'])
 
 if __name__ == '__main__':
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
