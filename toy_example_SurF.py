@@ -1590,7 +1590,7 @@ if __name__ == '__main__':
     print("\n2. Training SurF model (with covariate awareness)...")
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, covariates=covariates, mode='intensity', num_epochs=1500, alpha=.7, batch_size=128, log_interval=10)
+    trainer.train(obs_m, cen_m, covariates=covariates, mode='intensity', num_epochs=1500, alpha=.6, batch_size=128, log_interval=10)
     trainer.plot_training_history()
 
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
