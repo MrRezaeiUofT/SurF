@@ -307,7 +307,7 @@ class SurFToyTrainer:
         self.device = device
         self.save_dir = save_dir
         os.makedirs(save_dir, exist_ok=True)
-        self.optimizer = optim.AdamW(model.parameters(), lr=2e-4)
+        self.optimizer = optim.Adam(model.parameters(), lr=1e-4)
         self.best_loss = float('inf')
         self.train_history = {'epoch': [], 'cfm_loss': [], 'survival_loss': [], 'total_loss': []}
 
@@ -369,7 +369,7 @@ class SurFToyTrainer:
                                 observed: torch.Tensor,   # shape (B,)
                                 censored: torch.Tensor,   # shape (B,)
                                 covariates: Optional[torch.Tensor] = None, # Added covariates
-                                num_int_steps: int = 10
+                                num_int_steps: int = 20
                                 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Compute flow-matching loss and censoring-aware survival loss using only velocity field.
@@ -415,7 +415,7 @@ class SurFToyTrainer:
         )[0]
         
         # Intensity: λ_θ(y_i, x_cov_i) = (1.0 + ∂v_θ/∂x_t)^{-1}
-        lambda_theta = (1.0 + grad_v).clamp(min=1e-8).reciprocal()
+        lambda_theta = (1.0 + grad_v).clamp(min=1e-3).reciprocal()
         
         # Cumulative hazard: Λ_θ(y_i, x_cov_i) = ∫_0^{y_i} λ_θ(s, x_cov_i) ds
         # Use numerical integration with trapezoidal rule
@@ -1384,6 +1384,190 @@ class SurFToyAnalyzer:
                 results['surf_s_x0.0'], results['cox_s_x0.0'], results['rsf_s_x0.0'],
                 results['surf_s_x0.5'], results['cox_s_x0.5'], results['rsf_s_x0.5'],
                 results['surf_s_x1.0'], results['cox_s_x1.0'], results['rsf_s_x1.0'])
+    def plot_marginal_and_survival(self,
+                               observed: np.ndarray,
+                               censored: np.ndarray,
+                               true_times: np.ndarray,
+                               covariates: np.ndarray,
+                               data_generator: SurvivalDataGenerator,
+                               hazard_func: callable,
+                               n_samples: int = 1000,
+                               x_values: list = [0.0, 0.5, 1.0],
+                               mode: str = 'velocity'):
+        """
+        Create a figure showing marginal distributions and survival functions
+        for different covariate values.
+        
+        Args:
+            observed: Observed event times
+            censored: Censoring indicators
+            true_times: True event times
+            covariates: Covariate values
+            data_generator: Data generator instance
+            hazard_func: Hazard function
+            n_samples: Number of samples to generate
+            x_values: List of covariate values to plot
+            mode: Sampling mode ('velocity' or 'intensity')
+        """
+        
+        # Define color palette
+        colors = plt.cm.viridis(np.linspace(0, 0.8, len(x_values)))
+        
+        # Create figure with subplots
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+        fig.suptitle('Marginal Distribution and Survival Function Analysis', 
+                    fontsize=18, fontweight='bold')
+        
+        # Time grid for evaluation
+        t_max = max(np.max(true_times), np.max(observed)) * 1.2
+        t_grid = np.linspace(0, t_max, 200)
+        
+        # Plot for each covariate value
+        for idx, x_val in enumerate(x_values):
+            color = colors[idx]
+            
+            # Generate samples for this covariate value
+            cov_samples = np.full((n_samples, 1), x_val)
+            generated_samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
+            
+            # --- Left plot: Marginal Distribution ---
+            # Use KDE for smooth distribution
+            from scipy.stats import gaussian_kde
+            
+            # Filter true times for this covariate range
+            mask = np.abs(covariates.flatten() - x_val) < 0.25
+            true_times_filtered = true_times[mask] if np.any(mask) else true_times
+            
+            # Plot KDE for generated samples
+            if len(generated_samples) > 10:
+                kde_gen = gaussian_kde(generated_samples)
+                kde_x = np.linspace(0, np.percentile(generated_samples, 99), 300)
+                ax1.plot(kde_x, kde_gen(kde_x), color=color, linewidth=2.5, 
+                        label=f'SurF (x={x_val})', linestyle='-')
+            
+            # Plot histogram in background with low alpha
+            ax1.hist(generated_samples, bins=50, alpha=0.2, density=True, 
+                    color=color, edgecolor='none')
+            
+            # Add true distribution if available
+            if len(true_times_filtered) > 10 and idx == 0:  # Only show true for first x_val
+                kde_true = gaussian_kde(true_times_filtered)
+                ax1.plot(kde_x, kde_true(kde_x), 'k--', linewidth=2, 
+                        label='True Distribution', alpha=0.7)
+            
+            # --- Right plot: Survival Function ---
+            # Get true survival function
+            true_survival = data_generator.get_true_survival_function(t_grid, hazard_func, x_val=x_val)
+            
+            # Get predicted survival function
+            predicted_survival = self.get_learned_survival_function(t_grid, x_val=x_val)
+            
+            # Plot survival functions
+            ax2.plot(t_grid, true_survival, color=color, linewidth=2, 
+                    linestyle='--', alpha=0.7, label=f'True (x={x_val})')
+            ax2.plot(t_grid, predicted_survival, color=color, linewidth=3, 
+                    linestyle='-', label=f'SurF (x={x_val})')
+        
+        # --- Customize left plot (Marginal Distribution) ---
+        ax1.set_xlabel('Time', fontsize=14, fontweight='bold')
+        ax1.set_ylabel('Density', fontsize=14, fontweight='bold')
+        ax1.set_title('Marginal Time Distribution', fontsize=16, fontweight='bold')
+        ax1.grid(True, alpha=0.3, linestyle='--')
+        ax1.legend(loc='upper right', frameon=True, fancybox=True, shadow=True)
+        ax1.set_xlim(0, np.percentile(t_grid, 90))
+        
+        # Add annotation for mean values
+        mean_text = "Mean Times:\n"
+        for idx, x_val in enumerate(x_values):
+            cov_samples = np.full((n_samples, 1), x_val)
+            samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
+            mean_text += f"x={x_val}: {np.mean(samples):.2f}\n"
+        
+        ax1.text(0.95, 0.95, mean_text[:-1], transform=ax1.transAxes, 
+                fontsize=10, verticalalignment='top', horizontalalignment='right',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+        
+        # --- Customize right plot (Survival Function) ---
+        ax2.set_xlabel('Time', fontsize=14, fontweight='bold')
+        ax2.set_ylabel('Survival Probability S(t)', fontsize=14, fontweight='bold')
+        ax2.set_title('Survival Functions', fontsize=16, fontweight='bold')
+        ax2.grid(True, alpha=0.3, linestyle='--')
+        ax2.legend(loc='lower left', frameon=True, fancybox=True, shadow=True)
+        ax2.set_ylim(-0.02, 1.02)
+        ax2.set_xlim(0, np.percentile(t_grid, 90))
+        
+        # Add reference lines
+        ax2.axhline(y=0.5, color='gray', linestyle=':', alpha=0.5, linewidth=1)
+        ax2.axhline(y=0.25, color='gray', linestyle=':', alpha=0.3, linewidth=1)
+        ax2.axhline(y=0.75, color='gray', linestyle=':', alpha=0.3, linewidth=1)
+        
+        # Add median survival time annotations
+        median_text = "Median Survival:\n"
+        for idx, x_val in enumerate(x_values):
+            predicted_survival = self.get_learned_survival_function(t_grid, x_val=x_val)
+            # Find median survival time (where S(t) = 0.5)
+            median_idx = np.argmin(np.abs(predicted_survival - 0.5))
+            median_time = t_grid[median_idx]
+            median_text += f"x={x_val}: {median_time:.2f}\n"
+        
+        ax2.text(0.95, 0.50, median_text[:-1], transform=ax2.transAxes, 
+                fontsize=10, verticalalignment='center', horizontalalignment='right',
+                bbox=dict(boxstyle='round', facecolor='lightblue', alpha=0.8))
+        
+        plt.tight_layout()
+        
+        # Save the figure
+        plt.savefig(os.path.join(self.save_dir, 'marginal_and_survival.png'), 
+                    dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'marginal_and_survival.svg'), 
+                    bbox_inches='tight')
+        plt.show()
+        
+        # Optional: Create a second figure with joint visualization
+        fig2, ax = plt.subplots(1, 1, figsize=(10, 8))
+        
+        # Create a 2D visualization showing both density and survival
+        for idx, x_val in enumerate(x_values):
+            color = colors[idx]
+            
+            # Generate samples
+            cov_samples = np.full((n_samples, 1), x_val)
+            samples = self.sample_ode_method(n_samples, covariates=cov_samples, mode=mode)
+            
+            # Get survival function
+            survival = self.get_learned_survival_function(t_grid, x_val=x_val)
+            
+            # Plot survival function
+            ax.plot(t_grid, survival, color=color, linewidth=3, label=f'S(t|x={x_val})')
+            
+            # Add shaded density region (scaled for visualization)
+            if len(samples) > 10:
+                kde = gaussian_kde(samples)
+                density = kde(t_grid)
+                # Scale density to fit nicely with survival function
+                density_scaled = density / np.max(density) * 0.3
+                ax.fill_between(t_grid, 0, density_scaled, color=color, alpha=0.3)
+        
+        ax.set_xlabel('Time', fontsize=14, fontweight='bold')
+        ax.set_ylabel('Probability', fontsize=14, fontweight='bold')
+        ax.set_title('Joint View: Survival Functions with Marginal Densities', 
+                    fontsize=16, fontweight='bold')
+        ax.grid(True, alpha=0.3, linestyle='--')
+        ax.legend(loc='center right', frameon=True, fancybox=True, shadow=True)
+        ax.set_ylim(0, 1.1)
+        ax.set_xlim(0, np.percentile(t_grid, 90))
+        
+        # Add text annotation
+        ax.text(0.02, 0.95, 'Solid lines: Survival functions\nShaded areas: Marginal densities (scaled)', 
+                transform=ax.transAxes, fontsize=11, verticalalignment='top',
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'joint_marginal_survival.png'), 
+                    dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(self.save_dir, 'joint_marginal_survival.svg'), 
+                    bbox_inches='tight')
+        plt.show()
 
 if __name__ == '__main__':
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1406,7 +1590,7 @@ if __name__ == '__main__':
     print("\n2. Training SurF model (with covariate awareness)...")
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, covariates=covariates, mode='velocity', num_epochs=500, alpha=.7, batch_size=256, log_interval=100)
+    trainer.train(obs_m, cen_m, covariates=covariates, mode='intensity', num_epochs=1500, alpha=.7, batch_size=128, log_interval=10)
     trainer.plot_training_history()
 
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
@@ -1423,6 +1607,17 @@ if __name__ == '__main__':
     df_metrics, surf_s_x0, cox_s_x0, rsf_s_x0, surf_s_x05, cox_s_x05, rsf_s_x05, surf_s_x1, cox_s_x1, rsf_s_x1 = analyzer.compare_with_baselines_and_samples(
         obs_m, cen_m, true_m, covariates, gen, hz, t_grid, n_samples=SAMPLE_SIZE, mode='velocity'
     )
+    analyzer.plot_marginal_and_survival(
+    observed=obs_m,
+    censored=cen_m,
+    true_times=true_m,
+    covariates=covariates,
+    data_generator=gen,
+    hazard_func=hz,
+    n_samples=1000,
+    x_values=[0.0, 0.5, 1.0],  # Covariate values to plot
+    mode='velocity'
+)
 
     print("\n5. Summary report...")
     summary = {
