@@ -236,17 +236,16 @@ class SurFToyModel(nn.Module):
     def __init__(self, hidden_dim: int = 64, num_layers: int = 3, time_emb_dim: int = 16, num_heads: int = 4, num_covariates: int = 0):
         super().__init__()
         self.time_embed = TimeEmbedding(dim=time_emb_dim)
-        
+
         # Adjust input_dim to potentially include covariates
         self.num_covariates = num_covariates
-        input_dim = time_emb_dim + 1 # ε is a scalar
+        input_dim = time_emb_dim + 1  # ε is a scalar
         if num_covariates > 0:
             # Simple linear projection for covariates. Could be more complex.
-            self.covariate_proj = nn.Linear(num_covariates, time_emb_dim) # Project to same dim as time emb for consistency
-            input_dim += time_emb_dim # Add projected covariate dim
+            self.covariate_proj = nn.Linear(num_covariates, time_emb_dim)  # Project to same dim as time emb for consistency
+            input_dim += time_emb_dim  # Add projected covariate dim
         else:
             self.covariate_proj = None
-
 
         self.input_proj = nn.Linear(input_dim, hidden_dim)
 
@@ -260,20 +259,24 @@ class SurFToyModel(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
-        self.output_proj = nn.Linear(hidden_dim, 1)
+        # The velocity head (now with its own training parameters)
+        self.velocity_proj = nn.Linear(hidden_dim, 1)
+        
+        # The new intensity head (with its own training parameters)
+        self.intensity_proj = nn.Linear(hidden_dim, 1)
 
-    def get_velocity(self, t: torch.Tensor, xt: torch.Tensor, covariates: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def get_features(self, t: torch.Tensor, xt: torch.Tensor, covariates: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        Computes v(t, ε, x_cov) for each sample
+        Computes the shared intermediate features from the transformer encoder.
         """
         t_flat = t.reshape(-1)
-        eps_flat = xt.reshape(-1, 1) # xt here acts as epsilon in the flow
+        eps_flat = xt.reshape(-1, 1)  # xt here acts as epsilon in the flow
         t_emb = self.time_embed(t_flat)  # (B, time_emb_dim)
-        
+
         if self.num_covariates > 0 and covariates is not None:
             # Ensure covariates are (B, num_covariates)
             covariates_flat = covariates.reshape(t_flat.shape[0], self.num_covariates)
-            cov_emb = self.covariate_proj(covariates_flat) # (B, time_emb_dim)
+            cov_emb = self.covariate_proj(covariates_flat)  # (B, time_emb_dim)
             x = torch.cat([t_emb, eps_flat, cov_emb], dim=1)  # (B, time_emb_dim + 1 + time_emb_dim)
         else:
             x = torch.cat([t_emb, eps_flat], dim=1)  # (B, time_emb_dim + 1)
@@ -283,18 +286,28 @@ class SurFToyModel(nn.Module):
 
         # Pass through transformer
         x_enc = self.transformer(x_seq)  # (B, 1, hidden_dim)
+        return x_enc
 
+    def get_velocity(self, t: torch.Tensor, xt: torch.Tensor, covariates: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Computes v(t, ε, x_cov) for each sample
+        """
+        x_enc = self.get_features(t, xt, covariates)
         # Project to scalar and squeeze: (B,)
-        velocity = self.output_proj(x_enc).squeeze(1).squeeze(-1)
+        velocity = self.velocity_proj(x_enc).squeeze(1).squeeze(-1)
         return velocity
 
     def get_intensity(self, t: torch.Tensor, xt: torch.Tensor, covariates: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        λ(t, x_t, x_cov) = softplus(v(t, x_t, x_cov))
+        Computes the intensity λ(t, x_t, x_cov) using its own head.
         """
-        return F.softplus(self.get_velocity(t, xt, covariates))
+        x_enc = self.get_features(t, xt, covariates)
+        # Project to scalar and squeeze: (B,)
+        intensity = self.intensity_proj(x_enc).squeeze(1).squeeze(-1)
+        return F.softplus(intensity)
 
     def forward(self, t: torch.Tensor, xt: torch.Tensor, covariates: Optional[torch.Tensor] = None) -> torch.Tensor:
+        # The forward method can be used for the primary output, which is typically velocity
         return self.get_velocity(t, xt, covariates)
 
 
@@ -409,7 +422,7 @@ class SurFToyTrainer:
         # Compute gradient ∂v_θ/∂x_t (where x_t is the input that also corresponds to observed_for_grad)
         grad_v = torch.autograd.grad(
             outputs=v_at_observed.sum(),
-            inputs=observed_for_grad,
+            inputs=covariates_for_grad,
             create_graph=True,
             retain_graph=True
         )[0]
@@ -744,37 +757,44 @@ class SurFToyAnalyzer:
                 final_samples = zt[-1].squeeze(-1).clamp(min=0.0)  # (B,)
 
             elif mode == 'intensity':
-                # --- intensity-based inverse transform sampling ---
-                # This mode needs re-working to incorporate covariates properly for sampling.
-                # For now, it will effectively ignore covariates.
-                # To incorporate: you'd need to run this per covariate, or have a way to sample
-                # from a conditional cumulative hazard. This is more complex for inverse transform.
-                print("Warning: Intensity-based sampling does not currently support covariates.")
+                # --- intensity-based inverse transform sampling with covariates ---
+                print("Performing conditional inverse transform sampling...")
                 u = torch.rand(n_samples, device=self.device).clamp(min=1e-8)
                 target_cum_hazard = -torch.log(u)
 
                 t_samples = []
-                t_max = 30.0  # upper bound for search, increased for mixed hazard
+                t_max = 30.0  # upper bound for search
                 n_grid = 200 # More grid points for better accuracy
                 grid = torch.linspace(0.0, t_max, n_grid, device=self.device)  # (n_grid,)
-
-                # precompute λ(t) and cumulative Λ(t) for some average/fixed covariate value
-                # This is a limitation without a proper conditional inverse transform sampler
                 eps = torch.rand(1, device=self.device)  # fixed ε for all
+
+                # Check for covariates and reshape them
+                covs_tensor = None
+                if covariates is not None:
+                    # Ensure covariates are (n_samples, num_covariates)
+                    covs_tensor = torch.tensor(covariates, dtype=torch.float32, device=self.device)
+                    if covs_tensor.dim() == 1:
+                        covs_tensor = covs_tensor.unsqueeze(1)
                 
-                # If you want to use a fixed covariate for intensity mode sampling, define it here:
-                fixed_covariate_for_sampling = torch.tensor([[0.0]], dtype=torch.float32, device=self.device) # e.g., mean covariate
-                lambda_vals = self.model.get_intensity(grid, eps.expand_as(grid), fixed_covariate_for_sampling.expand(n_grid, -1))
-                cum_hazard = torch.cumsum(lambda_vals, dim=0) * (grid[1] - grid[0])  # trapezoidal approx
-
-                # for each target, find smallest t where Λ(t) >= target
-                for h in target_cum_hazard:
+                for i in range(n_samples):
+                    # For each sample, compute its specific cumulative hazard
+                    # using the i-th covariate value.
+                    current_cov = covs_tensor[i].unsqueeze(0) if covs_tensor is not None else None
+                    
+                    # Expand epsilon and covariate to match the grid size
+                    expanded_eps = eps.expand_as(grid)
+                    expanded_cov = current_cov.expand(n_grid, -1) if current_cov is not None else None
+                    
+                    lambda_vals = self.model.get_intensity(grid, expanded_eps, expanded_cov)
+                    cum_hazard = torch.cumsum(lambda_vals, dim=0) * (grid[1] - grid[0])
+                    
+                    # Find the time corresponding to the target cumulative hazard
+                    h = target_cum_hazard[i]
                     idx = torch.searchsorted(cum_hazard, h)
-                    t = grid[min(idx, n_grid-1)]
+                    t = grid[min(idx, n_grid - 1)]
                     t_samples.append(t)
-
+                
                 final_samples = torch.stack(t_samples)
-
             else:
                 raise ValueError(f"Unsupported mode: {mode}")
 
@@ -1579,7 +1599,7 @@ if __name__ == '__main__':
     print("1. Generating data with non-proportional hazards...")
     gen = SurvivalDataGenerator(seed=42)
     obs_m, cen_m, true_m, covariates, hz = gen.generate_mixed_hazard_data(
-        SAMPLE_SIZE, censoring_rate=0.4, covariate_effect_type='non_proportional'
+        SAMPLE_SIZE, censoring_rate=0.0, covariate_effect_type='non_proportional'
     )
     covariates = covariates.reshape(-1, NUM_COVARIATES)
     print(f"Mixed: {len(obs_m)} samples, {100 * np.mean(cen_m):.1f}% censored")
@@ -1590,7 +1610,7 @@ if __name__ == '__main__':
     print("\n2. Training SurF model (with covariate awareness)...")
     model = SurFToyModel(hidden_dim=64, num_layers=3, time_emb_dim=16, num_covariates=NUM_COVARIATES)
     trainer = SurFToyTrainer(model, device=device, save_dir=out)
-    trainer.train(obs_m, cen_m, covariates=covariates, mode='intensity', num_epochs=1500, alpha=.6, batch_size=128, log_interval=10)
+    trainer.train(obs_m, cen_m, covariates=covariates, mode='intensity', num_epochs=1000, alpha=.6, batch_size=128, log_interval=10)
     trainer.plot_training_history()
 
     model.load_state_dict(torch.load(os.path.join(out, 'best_model.pth'), map_location=device))
@@ -1616,7 +1636,7 @@ if __name__ == '__main__':
     hazard_func=hz,
     n_samples=1000,
     x_values=[0.0, 0.5, 1.0],  # Covariate values to plot
-    mode='velocity'
+    mode='intensity'
 )
 
     print("\n5. Summary report...")
