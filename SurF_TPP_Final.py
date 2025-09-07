@@ -2314,7 +2314,7 @@ def main():
     # Configuration
     dataset_name = 'taobao'  # Change as needed
     config = {
-        'data_dir': 'data',
+        'data_dir': '../data',
         'dataset_name': dataset_name,
         'results_dir': f'results/enhanced_surf_vs_baselines_{dataset_name}',
         'hidden_dim': 128,
