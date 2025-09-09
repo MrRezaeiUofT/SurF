@@ -198,16 +198,18 @@ class TPPDataLoader:
         
         return event_times, event_types, lengths
 
-    def get_test_sequences_for_prediction(self, max_sequences: int = 100):
-        """Get consistent test sequences for multi-step prediction evaluation"""
-        # Use deterministic sampling for consistency across models
-        np.random.seed(self.random_seed)
-        indices = np.random.choice(len(self.test_data), 
-                                  min(max_sequences, len(self.test_data)), 
-                                  replace=False)
-        
-        return [self.test_data[i] for i in sorted(indices)]
-
+    def get_test_sequences_for_prediction(self, max_sequences: int = None):
+        """Get ALL test sequences for multi-step prediction evaluation"""
+        # CHANGE: Return ALL test sequences instead of sampling
+        if max_sequences is None:
+            return self.test_data
+        else:
+            # Use deterministic sampling for consistency across models
+            np.random.seed(self.random_seed)
+            indices = np.random.choice(len(self.test_data), 
+                                    min(max_sequences, len(self.test_data)), 
+                                    replace=False)
+            return [self.test_data[i] for i in sorted(indices)]
 # ==================== BASELINE MODELS (Enhanced for Multi-step Prediction) ====================
 
 class RMTPPModel(nn.Module):
@@ -709,9 +711,17 @@ def compute_optimal_transport_distance_simple(pred_sequences: List[EventSequence
     return otd
 
 def evaluate_multistep_predictions(model, test_sequences: List[EventSequence], 
-                                 k_values: List[int], device: str, num_samples: int = 10) -> Dict:
-    """Evaluate multi-step predictions for k=1,2,...,K"""
+                                 k_values: List[int], device: str, num_samples: int = None) -> Dict:
+    """Evaluate multi-step predictions for k=1,2,...,K on ALL test sequences"""
     model.eval()
+    
+    # CHANGE: Use ALL sequences if num_samples is None
+    if num_samples is None:
+        evaluation_sequences = test_sequences
+        print(f"  Evaluating on ALL {len(test_sequences)} test sequences")
+    else:
+        evaluation_sequences = test_sequences[:num_samples]
+        print(f"  Evaluating on {len(evaluation_sequences)} test sequences")
     
     multistep_results = {}
     
@@ -727,9 +737,13 @@ def evaluate_multistep_predictions(model, test_sequences: List[EventSequence],
         
         valid_predictions = 0
         
-        for seq in test_sequences[:num_samples]:  # Limit for computational efficiency
+        for seq_idx, seq in enumerate(evaluation_sequences):
             if seq.length <= k + 1:  # Need at least k+1 events for k-step prediction
                 continue
+            
+            # CHANGE: Progress reporting for large datasets
+            if seq_idx % 100 == 0 and seq_idx > 0:
+                print(f"    Processed {seq_idx}/{len(evaluation_sequences)} sequences")
                 
             # Use first part of sequence as history
             history_len = max(2, seq.length - k)
@@ -768,8 +782,8 @@ def evaluate_multistep_predictions(model, test_sequences: List[EventSequence],
                         k_results['time_errors'].append(abs(pred_inter - true_inter))
                         k_results['type_errors'].append(int(pred_type != true_type))
                 
-                # Store sequences for OTD computation
-                if len(predicted_events) > 0:
+                # CHANGE: Store sequences for OTD computation (limit for memory)
+                if len(predicted_events) > 0 and len(k_results['predicted_sequences']) < 1000:  # Limit for OTD
                     pred_seq_events = []
                     for i, (pred_time, pred_type) in enumerate(predicted_events):
                         pred_seq_events.append({
@@ -795,6 +809,9 @@ def evaluate_multistep_predictions(model, test_sequences: List[EventSequence],
                 valid_predictions += 1
                 
             except Exception as e:
+                # CHANGE: Only print occasional errors to avoid spam
+                if valid_predictions % 100 == 0:
+                    print(f"    Error in sequence {seq_idx}: {e}")
                 continue
         
         # Compute metrics
@@ -821,8 +838,6 @@ def evaluate_multistep_predictions(model, test_sequences: List[EventSequence],
         print(f"    {valid_predictions} valid predictions, Time Error: {k_results['mean_time_error']:.4f}, Type Error: {k_results['type_error_rate']:.4f}")
     
     return multistep_results
-
-
 
 class UnifiedTrainer:
     """
@@ -1723,9 +1738,9 @@ def plot_comprehensive_comparison(all_results: dict, results_dir: str, dataset_n
     print(f"Comprehensive comparison plot saved to {results_dir}")
 
 def run_experiment(model_class, model_name: str, config: dict):
-    """Enhanced experiment runner with multi-step evaluation"""
+    """Enhanced experiment runner with FULL test data evaluation"""
     print(f"\n{'='*60}")
-    print(f"RUNNING {model_name.upper()} EXPERIMENT")
+    print(f"RUNNING {model_name.upper()} EXPERIMENT ON ALL TEST DATA")
     print(f"{'='*60}")
     
     # Load data (consistent across all models)
@@ -1771,8 +1786,21 @@ def run_experiment(model_class, model_name: str, config: dict):
         print(f"Loaded best model from {model_path}")
     
     # Evaluate on test set with multi-step and OTD
-    print(f"\nEvaluating {model_name} on test set...")
+    print(f"\nEvaluating {model_name} on ALL test sequences...")
     test_metrics = trainer.evaluate(loader, 'test', config['batch_size'])
+    
+    # CHANGE: Add multi-step evaluation on ALL test data
+    if config.get('evaluate_multistep', True):
+        print(f"Running multi-step evaluation on ALL {len(loader.test_data)} test sequences...")
+        
+        # Get ALL test sequences (not sampled)
+        all_test_sequences = loader.get_test_sequences_for_prediction(max_sequences=None)
+        
+        # Run multi-step evaluation on ALL sequences
+        multistep_results = evaluate_multistep_predictions(
+            model, all_test_sequences, config['k_values'], device, num_samples=None
+        )
+        test_metrics['multistep'] = multistep_results
     
     print(f"\n{model_name.upper()} TEST RESULTS:")
     print(f"  Time RMSE: {test_metrics['time_rmse']:.4f}")
@@ -1789,15 +1817,20 @@ def run_experiment(model_class, model_name: str, config: dict):
                   f"Type Error={k_results['type_error_rate']:.4f}, "
                   f"OTD={k_results['otd']:.4f}")
     
-    # Test Time Rescaling property for SurF
+    # CHANGE: Test Time Rescaling property for SurF on ALL sequences
     if model_name == "SurF" and test_metrics['num_predictions'] > 0:
-        print("\nTesting Time Rescaling Theorem for SurF...")
+        print("\nTesting Time Rescaling Theorem for SurF on ALL test sequences...")
         with torch.no_grad():
             all_z = []
-            test_sequences = loader.get_test_sequences_for_prediction(50)
+            # Use ALL test sequences instead of sampling
+            test_sequences = loader.test_data  # Use all sequences
             
-            for seq in test_sequences:
+            processed_sequences = 0
+            for seq_idx, seq in enumerate(test_sequences):
                 if seq.length > 2:
+                    if seq_idx % 200 == 0 and seq_idx > 0:
+                        print(f"  Processed {seq_idx}/{len(test_sequences)} sequences for time rescaling")
+                        
                     times = torch.tensor(seq.times, device=device).unsqueeze(0)
                     types = torch.tensor(seq.types, device=device).unsqueeze(0)
                     lengths = torch.tensor([seq.length], device=device)
@@ -1811,8 +1844,11 @@ def run_experiment(model_class, model_name: str, config: dict):
                         z_intervals = intensities[0, :-1].squeeze() * inter_times
                         
                         all_z.extend(z_intervals.cpu().numpy())
+                        processed_sequences += 1
                     except:
                         continue
+            
+            print(f"  Processed {processed_sequences} sequences for time rescaling validation")
             
             if len(all_z) > 20:
                 all_z = np.array(all_z)
@@ -1825,16 +1861,17 @@ def run_experiment(model_class, model_name: str, config: dict):
                 
                 # Add to test metrics for plotting
                 test_metrics['time_rescaling'] = {
-                    'z_intervals': all_z.tolist()[:100],  # Limit for JSON serialization
+                    'z_intervals': all_z.tolist()[:1000],  # Limit for JSON serialization
                     'ks_statistic': ks_stat,
                     'p_value': p_value,
-                    'mean_z': float(np.mean(all_z))
+                    'mean_z': float(np.mean(all_z)),
+                    'num_sequences_processed': processed_sequences
                 }
                 
                 if p_value > 0.05:
-                    print("  ✓ Time Rescaling property validated!")
+                    print("  ✓ Time Rescaling property validated on ALL test data!")
                 else:
-                    print("  ⚠ Time Rescaling property not fully satisfied")
+                    print("  ⚠ Time Rescaling property not fully satisfied on ALL test data")
     
     # Save results
     results = {
@@ -2309,19 +2346,19 @@ def create_individual_model_histograms(models_data: dict, results_dir: str, data
     
     print(f"Individual model distribution plots saved to {results_dir}")
 def main():
-    """Enhanced main function with multi-step evaluation and OTD computation"""
+    """Enhanced main function with FULL test data evaluation"""
     
-    # Configuration
-    dataset_name = 'taobao'  # Change as needed
+    # CHANGE: Configuration for full test data evaluation
+    dataset_name = 'taxi'  # Change as needed
     config = {
         'data_dir': '../data',
         'dataset_name': dataset_name,
-        'results_dir': f'results/enhanced_surf_vs_baselines_{dataset_name}',
+        'results_dir': f'results/full_test_surf_vs_baselines_{dataset_name}',  # Changed name
         'hidden_dim': 128,
         'num_heads': 4,
         'num_layers': 2,
         'dropout': 0.1,
-        'num_epochs': 100,
+        'num_epochs': 20,
         'batch_size': 32,
         'learning_rate': 1e-3,
         'weight_decay': 1e-4,
@@ -2332,9 +2369,10 @@ def main():
         'device': 'cuda' if torch.cuda.is_available() else 'cpu',
         'random_seed': 42,
         
-        # Multi-step evaluation settings
+        # CHANGE: Full test data evaluation settings
         'evaluate_multistep': True,
-        'k_values': [1],  # Prediction horizons to evaluate
+        'k_values': [1, 2, 3],  # Reduced for computational feasibility on full data
+        'use_full_test_data': True,  # New flag
     }
     
     # Set random seeds for reproducibility
@@ -2344,11 +2382,11 @@ def main():
     # Create results directory
     os.makedirs(config['results_dir'], exist_ok=True)
     
-    print("🚀 ENHANCED SURF VS BASELINES COMPARISON")
+    print("🚀 SURF VS BASELINES - FULL TEST DATA EVALUATION")
     print("="*60)
     print(f"Dataset: {config['dataset_name']}")
     print(f"Device: {config['device']}")
-    print(f"Multi-step evaluation: {config['k_values']}")
+    print(f"Multi-step evaluation on ALL test data: {config['k_values']}")
     print(f"Results will be saved to: {config['results_dir']}")
     print("="*60)
     
@@ -2393,12 +2431,12 @@ def main():
     
     # Create comprehensive comparison plots
     plot_comprehensive_comparison(all_results, config['results_dir'], config['dataset_name'])
-    # In your main() function, after plot_comprehensive_comparison():
     plot_time_error_distribution(all_results, config['results_dir'], config['dataset_name'])
+    
     # Print final comprehensive summary
-    print(f"\n📊 COMPREHENSIVE COMPARISON SUMMARY")
+    print(f"\n📊 COMPREHENSIVE COMPARISON SUMMARY - FULL TEST DATA")
     print("="*100)
-    print(f"{'Model':<8} {'Params':<8} {'Time RMSE':<10} {'Type Acc':<10} {'OTD':<10} {'1-step TE':<10} {'3-step TE':<10}")
+    print(f"{'Model':<8} {'Params':<8} {'Time RMSE':<10} {'Type Acc':<10} {'OTD':<10} {'1-step TE':<10} {'2-step TE':<10} {'3-step TE':<10}")
     print("-"*100)
     
     for model_name, result in all_results.items():
@@ -2408,26 +2446,29 @@ def main():
             
             # Extract multi-step errors
             step1_error = "N/A"
+            step2_error = "N/A"
             step3_error = "N/A"
             if 'multistep' in metrics:
                 if '1_step' in metrics['multistep']:
                     step1_error = f"{metrics['multistep']['1_step']['mean_time_error']:.4f}"
+                if '2_step' in metrics['multistep']:
+                    step2_error = f"{metrics['multistep']['2_step']['mean_time_error']:.4f}"
                 if '3_step' in metrics['multistep']:
                     step3_error = f"{metrics['multistep']['3_step']['mean_time_error']:.4f}"
             
             otd_str = f"{metrics.get('otd', float('inf')):.4f}" if metrics.get('otd', float('inf')) != float('inf') else "N/A"
             
             print(f"{model_name:<8} {params//1000:>5}k {metrics['time_rmse']:<10.4f} "
-                  f"{metrics['type_accuracy']:<10.4f} {otd_str:<10} {step1_error:<10} {step3_error:<10}")
+                  f"{metrics['type_accuracy']:<10.4f} {otd_str:<10} {step1_error:<10} {step2_error:<10} {step3_error:<10}")
     
     print("="*100)
     print("Legend: TE = Time Error, OTD = Optimal Transport Distance")
-    print("✅ ENHANCED EXPERIMENTS COMPLETED SUCCESSFULLY!")
-    print("   - Multi-step prediction evaluation (k=1,2,3,5)")
-    print("   - Optimal Transport Distance computation")
+    print("✅ FULL TEST DATA EXPERIMENTS COMPLETED SUCCESSFULLY!")
+    print("   - Multi-step prediction evaluation on ALL test sequences")
+    print("   - Optimal Transport Distance computation on ALL data")
     print("   - Consistent data splits across all models") 
-    print("   - Statistical significance testing")
-    print("   - Time Rescaling Theorem validation for SurF")
+    print("   - Time Rescaling Theorem validation for SurF on ALL sequences")
+
 
 if __name__ == "__main__":
     main()

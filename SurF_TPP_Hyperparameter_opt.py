@@ -161,7 +161,7 @@ class SurfOptimizer:
                 'results_dir': str(trial_dir),
                 'device': self.device,
                 'random_seed': self.random_seed,
-                'num_epochs': 5,  # Reduced for optimization speed
+                'num_epochs': 20,  # Reduced for optimization speed
                 'eval_interval': 5,
                 'print_interval': 99999,  # Suppress frequent printing
                 **opt_params,
@@ -600,9 +600,9 @@ def main():
     # Configuration
     config = {
         'data_dir': '../data',
-        'dataset_name': 'taxi',  # Change to your dataset
+        'dataset_name': 'taobao',  # Change to your dataset
         'results_dir': 'hyperopt_results',
-        'n_trials': 5,
+        'n_trials': 10,
         'timeout': 3600,  # 1 hour
         'random_seed': 42
     }

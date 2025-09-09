@@ -287,7 +287,7 @@ class SurFTrainer:
                 else:
                     patience_counter += 1
                 
-                if patience_counter > 50:
+                if patience_counter > 150:
                     print(f"Early stopping at epoch {epoch+1}")
                     break
             
@@ -755,13 +755,13 @@ def create_comparison_figure(save_path='surf_vrnn_theoretical_comparison.png'):
     print("\nTraining SurF Variational Model (Theory-Based)...")
     surf_model = SurFModel(hidden_dim=256).to(device)
     surf_trainer = SurFTrainer(surf_model)
-    surf_trainer.train(true_spike_trains, n_epochs=5000)
+    surf_trainer.train(true_spike_trains, n_epochs=2000)
     
     # Train VRNN baseline
     print("\nTraining Variational RNN baseline...")
     vrnn_model = VRNNModel(hidden_dim=256, latent_dim=32)
     vrnn_trainer = VRNNTrainer(vrnn_model, device=device)
-    vrnn_trainer.train(true_spike_trains, num_epochs=5000)
+    vrnn_trainer.train(true_spike_trains, num_epochs=2000)
     
     # Generate predictions
     print("\nGenerating predictions...")
