@@ -1350,393 +1350,6 @@ class UnifiedTrainer:
             print(f"  Average epoch time: {avg_epoch_time:.1f}s")
 # ==================== ENHANCED VISUALIZATION ====================
 
-def plot_comprehensive_comparison(all_results: dict, results_dir: str, dataset_name: str):
-    """Create comprehensive comparison plots including multi-step and OTD analysis"""
-    
-    plt.style.use('default')
-    sns.set_palette("husl")
-    
-    # Create large figure with multiple subplots
-    fig = plt.figure(figsize=(24, 20))
-    
-    # Extract data for models with valid results
-    models_data = {}
-    for model_name, result in all_results.items():
-        if 'test_metrics' in result and result['test_metrics']['num_predictions'] > 0:
-            models_data[model_name] = result
-    
-    if not models_data:
-        print("No valid data for comprehensive plots")
-        return
-    
-    model_names = list(models_data.keys())
-    n_models = len(model_names)
-    
-    # Color scheme - highlight SurF
-    colors = ['red' if name == 'SurF' else f'C{i}' for i, name in enumerate(model_names)]
-    
-    # 1. Basic Performance Metrics Bar Chart
-    plt.subplot(4, 4, 1)
-    metrics = ['time_rmse', 'type_error_rate', 'otd']
-    metric_labels = ['Time RMSE', 'Type Error Rate', 'OTD']
-    
-    x = np.arange(n_models)
-    width = 0.25
-    
-    for i, (metric, label) in enumerate(zip(metrics, metric_labels)):
-        values = []
-        for model_name in model_names:
-            val = models_data[model_name]['test_metrics'].get(metric, float('inf'))
-            values.append(val if val != float('inf') else 0)
-        
-        bars = plt.bar(x + i*width, values, width, label=label, alpha=0.8)
-        
-        # Color SurF bars differently
-        for j, name in enumerate(model_names):
-            if name == 'SurF':
-                bars[j].set_color('red')
-    
-    plt.xlabel('Models')
-    plt.ylabel('Score')
-    plt.title('Overall Performance Comparison')
-    plt.xticks(x + width, model_names, rotation=45)
-    plt.legend()
-    plt.yscale('log')
-    plt.grid(True, alpha=0.3)
-    
-    # 2. Multi-step Performance (if available)
-    plt.subplot(4, 4, 2)
-    multistep_available = False
-    for model_name in model_names:
-        if 'multistep' in models_data[model_name]['test_metrics']:
-            multistep_available = True
-            break
-    
-    if multistep_available:
-        for model_name, color in zip(model_names, colors):
-            if 'multistep' in models_data[model_name]['test_metrics']:
-                multistep = models_data[model_name]['test_metrics']['multistep']
-                k_values = []
-                errors = []
-                
-                for k_step in sorted(multistep.keys()):
-                    k_val = int(k_step.split('_')[0])
-                    k_values.append(k_val)
-                    errors.append(multistep[k_step]['mean_time_error'])
-                
-                plt.plot(k_values, errors, marker='o', label=model_name, color=color, linewidth=2)
-        
-        plt.xlabel('Prediction Steps (k)')
-        plt.ylabel('Mean Time Error')
-        plt.title('Multi-step Time Prediction Error')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-    else:
-        plt.text(0.5, 0.5, 'Multi-step data\nnot available', 
-                ha='center', va='center', transform=plt.gca().transAxes)
-        plt.title('Multi-step Performance')
-    
-    # 3. OTD Comparison by k-steps
-    plt.subplot(4, 4, 3)
-    if multistep_available:
-        for model_name, color in zip(model_names, colors):
-            if 'multistep' in models_data[model_name]['test_metrics']:
-                multistep = models_data[model_name]['test_metrics']['multistep']
-                k_values = []
-                otd_values = []
-                
-                for k_step in sorted(multistep.keys()):
-                    k_val = int(k_step.split('_')[0])
-                    otd = multistep[k_step].get('otd', float('inf'))
-                    if otd != float('inf'):
-                        k_values.append(k_val)
-                        otd_values.append(otd)
-                
-                if k_values:
-                    plt.plot(k_values, otd_values, marker='s', label=model_name, color=color, linewidth=2)
-        
-        plt.xlabel('Prediction Steps (k)')
-        plt.ylabel('Optimal Transport Distance')
-        plt.title('Multi-step OTD')
-        plt.legend()
-        plt.yscale('log')
-        plt.grid(True, alpha=0.3)
-    else:
-        plt.text(0.5, 0.5, 'OTD data\nnot available', 
-                ha='center', va='center', transform=plt.gca().transAxes)
-        plt.title('Multi-step OTD')
-    
-    # 4. Type Accuracy by k-steps
-    plt.subplot(4, 4, 4)
-    if multistep_available:
-        for model_name, color in zip(model_names, colors):
-            if 'multistep' in models_data[model_name]['test_metrics']:
-                multistep = models_data[model_name]['test_metrics']['multistep']
-                k_values = []
-                accuracies = []
-                
-                for k_step in sorted(multistep.keys()):
-                    k_val = int(k_step.split('_')[0])
-                    acc = 1.0 - multistep[k_step].get('type_error_rate', 1.0)
-                    k_values.append(k_val)
-                    accuracies.append(acc)
-                
-                plt.plot(k_values, accuracies, marker='^', label=model_name, color=color, linewidth=2)
-        
-        plt.xlabel('Prediction Steps (k)')
-        plt.ylabel('Type Accuracy')
-        plt.title('Multi-step Type Prediction')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-    else:
-        plt.text(0.5, 0.5, 'Type accuracy data\nnot available', 
-                ha='center', va='center', transform=plt.gca().transAxes)
-        plt.title('Multi-step Type Accuracy')
-    
-    # 5-8. Scatter plots for time predictions (first 4 models)
-    scatter_positions = [5, 6, 7, 8]
-    for idx, model_name in enumerate(model_names[:4]):
-        plt.subplot(4, 4, scatter_positions[idx])
-        test_metrics = models_data[model_name]['test_metrics']
-        
-        if len(test_metrics.get('true_times', [])) > 0:
-            true_times = np.array(test_metrics['true_times'])
-            pred_times = np.array(test_metrics['pred_times'])
-            
-            # Sample for visibility
-            n_points = min(500, len(true_times))
-            indices = np.random.choice(len(true_times), n_points, replace=False)
-            
-            true_subset = true_times[indices]
-            pred_subset = pred_times[indices]
-            
-            plt.scatter(true_subset, pred_subset, alpha=0.6, s=20, color=colors[idx])
-            
-            # Perfect prediction line
-            max_val = max(np.max(true_subset), np.max(pred_subset))
-            min_val = min(np.min(true_subset), np.min(pred_subset))
-            plt.plot([min_val, max_val], [min_val, max_val], 'r--', alpha=0.8)
-            
-            # Calculate correlation
-            correlation = np.corrcoef(true_subset, pred_subset)[0, 1]
-            plt.text(0.05, 0.95, f'R = {correlation:.3f}', 
-                    transform=plt.gca().transAxes, fontsize=10,
-                    bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
-        
-        plt.xlabel('True Inter-arrival Time')
-        plt.ylabel('Predicted Inter-arrival Time')
-        plt.title(f'{model_name} - Time Prediction')
-        plt.grid(True, alpha=0.3)
-    
-    # 9. Training curves comparison
-    plt.subplot(4, 4, 9)
-    for model_name, color in zip(model_names, colors):
-        if 'train_history' in models_data[model_name]:
-            history = models_data[model_name]['train_history']
-            epochs = [h['epoch'] for h in history]
-            train_loss = [h['train_loss'] for h in history]
-            dev_loss = [h['dev_loss'] for h in history]
-            
-            plt.plot(epochs, train_loss, '--', color=color, alpha=0.7, label=f'{model_name} Train')
-            plt.plot(epochs, dev_loss, '-', color=color, linewidth=2, label=f'{model_name} Dev')
-    
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('Training Curves')
-    plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
-    plt.yscale('log')
-    plt.grid(True, alpha=0.3)
-    
-    # 10. Error distributions
-    plt.subplot(4, 4, 10)
-    for model_name, color in zip(model_names, colors):
-        test_metrics = models_data[model_name]['test_metrics']
-        if len(test_metrics.get('true_times', [])) > 0:
-            true_times = np.array(test_metrics['true_times'])
-            pred_times = np.array(test_metrics['pred_times'])
-            errors = pred_times - true_times
-            
-            plt.hist(errors, bins=30, alpha=0.6, label=model_name, density=True, color=color)
-    
-    plt.xlabel('Prediction Error (Pred - True)')
-    plt.ylabel('Density')
-    plt.title('Time Prediction Error Distributions')
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    
-    # 11. Cumulative error analysis
-    plt.subplot(4, 4, 11)
-    for model_name, color in zip(model_names, colors):
-        test_metrics = models_data[model_name]['test_metrics']
-        if len(test_metrics.get('true_times', [])) > 0:
-            true_times = np.array(test_metrics['true_times'])
-            pred_times = np.array(test_metrics['pred_times'])
-            abs_errors = np.abs(pred_times - true_times)
-            
-            sorted_errors = np.sort(abs_errors)
-            y = np.arange(1, len(sorted_errors) + 1) / len(sorted_errors)
-            plt.plot(sorted_errors, y, label=model_name, linewidth=2, color=color)
-    
-    plt.xlabel('Absolute Error')
-    plt.ylabel('Cumulative Probability')
-    plt.title('Cumulative Error Distribution')
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.xscale('log')
-    
-    # 12. Model complexity vs performance
-    plt.subplot(4, 4, 12)
-    param_counts = []
-    performance_scores = []
-    
-    for model_name in model_names:
-        params = models_data[model_name]['model_config']['num_parameters']
-        # Use inverse of combined error as performance score
-        time_rmse = models_data[model_name]['test_metrics']['time_rmse']
-        type_error = models_data[model_name]['test_metrics']['type_error_rate']
-        performance = 1.0 / (1.0 + time_rmse + type_error)
-        
-        param_counts.append(params)
-        performance_scores.append(performance)
-    
-    scatter = plt.scatter(param_counts, performance_scores, c=colors, s=100, alpha=0.8)
-    for i, model_name in enumerate(model_names):
-        plt.annotate(model_name, (param_counts[i], performance_scores[i]), 
-                    xytext=(5, 5), textcoords='offset points', fontsize=10)
-    
-    plt.xlabel('Number of Parameters')
-    plt.ylabel('Performance Score')
-    plt.title('Model Complexity vs Performance')
-    plt.xscale('log')
-    plt.grid(True, alpha=0.3)
-    
-    # 13. Time Rescaling validation for SurF (if available)
-    plt.subplot(4, 4, 13)
-    if 'SurF' in models_data and 'time_rescaling' in models_data['SurF']['test_metrics']:
-        z_intervals = models_data['SurF']['test_metrics']['time_rescaling']['z_intervals']
-        
-        # Histogram of z intervals
-        plt.hist(z_intervals, bins=30, density=True, alpha=0.7, color='red', label='Observed')
-        
-        # Theoretical exponential distribution
-        x = np.linspace(0, np.max(z_intervals), 100)
-        plt.plot(x, np.exp(-x), 'k--', linewidth=2, label='Exp(1)')
-        
-        plt.xlabel('Transformed Inter-arrival Times (z)')
-        plt.ylabel('Density')
-        plt.title('SurF Time Rescaling Validation')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-    else:
-        plt.text(0.5, 0.5, 'Time rescaling\nvalidation not\navailable for SurF', 
-                ha='center', va='center', transform=plt.gca().transAxes)
-        plt.title('Time Rescaling Validation')
-    
-    # 14. Statistical significance tests
-    plt.subplot(4, 4, 14)
-    if len(model_names) > 1:
-        # Compare all models pairwise on time prediction
-        p_values_matrix = np.ones((n_models, n_models))
-        
-        for i in range(n_models):
-            for j in range(i+1, n_models):
-                model1_errors = np.array(models_data[model_names[i]]['test_metrics']['true_times']) - \
-                               np.array(models_data[model_names[i]]['test_metrics']['pred_times'])
-                model2_errors = np.array(models_data[model_names[j]]['test_metrics']['true_times']) - \
-                               np.array(models_data[model_names[j]]['test_metrics']['pred_times'])
-                
-                if len(model1_errors) > 10 and len(model2_errors) > 10:
-                    # Wilcoxon rank-sum test
-                    from scipy.stats import ranksums
-                    _, p_value = ranksums(np.abs(model1_errors), np.abs(model2_errors))
-                    p_values_matrix[i, j] = p_value
-                    p_values_matrix[j, i] = p_value
-        
-        # Plot heatmap
-        im = plt.imshow(p_values_matrix, cmap='RdYlBu_r', vmin=0, vmax=0.1)
-        plt.colorbar(im, label='p-value')
-        plt.xticks(range(n_models), model_names, rotation=45)
-        plt.yticks(range(n_models), model_names)
-        plt.title('Statistical Significance\n(Time Prediction)')
-        
-        # Add text annotations
-        for i in range(n_models):
-            for j in range(n_models):
-                if i != j:
-                    text = f'{p_values_matrix[i, j]:.3f}'
-                    plt.text(j, i, text, ha="center", va="center", 
-                            color="white" if p_values_matrix[i, j] < 0.05 else "black")
-    else:
-        plt.text(0.5, 0.5, 'Need multiple models\nfor significance testing', 
-                ha='center', va='center', transform=plt.gca().transAxes)
-        plt.title('Statistical Significance')
-    
-    # 15. Summary performance table
-    plt.subplot(4, 4, 15)
-    plt.axis('off')
-    
-    # Create summary table
-    table_data = []
-    headers = ['Model', 'Time RMSE', 'Type Acc', 'OTD', 'Params']
-    
-    for model_name in model_names:
-        metrics = models_data[model_name]['test_metrics']
-        config = models_data[model_name]['model_config']
-        
-        row = [
-            model_name,
-            f"{metrics['time_rmse']:.3f}",
-            f"{metrics['type_accuracy']:.3f}",
-            f"{metrics.get('otd', float('inf')):.3f}" if metrics.get('otd', float('inf')) != float('inf') else "N/A",
-            f"{config['num_parameters']/1000:.1f}k"
-        ]
-        table_data.append(row)
-    
-    # Create table
-    table = plt.table(cellText=table_data, colLabels=headers,
-                     cellLoc='center', loc='center')
-    table.auto_set_font_size(False)
-    table.set_fontsize(10)
-    table.scale(1.2, 1.5)
-    
-    # Highlight best performers
-    for i, model_name in enumerate(model_names):
-        if model_name == 'SurF':
-            for j in range(len(headers)):
-                table[(i+1, j)].set_facecolor('#ffcccc')
-    
-    plt.title('Performance Summary', pad=20)
-    
-    # 16. Future work suggestions
-    plt.subplot(4, 4, 16)
-    plt.axis('off')
-    
-    future_work_text = """
-    Future Research Directions:
-    
-    • Extended multi-step prediction (k>5)
-    • Advanced OTD metrics
-    • Uncertainty quantification
-    • Real-time adaptation
-    • Scalability analysis
-    • Domain transfer studies
-    • Theoretical guarantees
-    """
-    
-    plt.text(0.05, 0.95, future_work_text, transform=plt.gca().transAxes, 
-            verticalalignment='top', fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.5", facecolor="lightblue", alpha=0.8))
-    plt.title('Future Research')
-    
-    plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, f'comprehensive_comparison_{dataset_name}.png'), 
-                dpi=300, bbox_inches='tight')
-    plt.savefig(os.path.join(results_dir, f'comprehensive_comparison_{dataset_name}.svg'), 
-                format='svg', bbox_inches='tight')
-    plt.close()
-    
-    print(f"Comprehensive comparison plot saved to {results_dir}")
-
 def run_experiment(model_class, model_name: str, config: dict):
     """Enhanced experiment runner with FULL test data evaluation"""
     print(f"\n{'='*60}")
@@ -2157,7 +1770,7 @@ def plot_distribution_histograms(all_results: dict, results_dir: str, dataset_na
     plt.savefig(os.path.join(results_dir, f'distribution_histograms_{dataset_name}.png'), 
                 dpi=300, bbox_inches='tight')
     plt.savefig(os.path.join(results_dir, f'distribution_histograms_{dataset_name}.svg'), 
-                format='svg', bbox_inches='tight')
+                format='svg')
     plt.close()
     
     print(f"Distribution histogram plots saved to {results_dir}")
@@ -2165,15 +1778,135 @@ def plot_distribution_histograms(all_results: dict, results_dir: str, dataset_na
     # Also create individual model plots for detailed analysis
     create_individual_model_histograms(models_data, results_dir, dataset_name, colors)
 def plot_time_error_distribution(all_results: dict, results_dir: str, dataset_name: str):
-    """Create histogram of time prediction errors only"""
+    """Plot time error distributions for all models"""
     
     import matplotlib.pyplot as plt
-    import seaborn as sns
     import numpy as np
     import os
     
-    plt.style.use('default')
-    sns.set_palette("husl")
+    # Extract valid data
+    models_data = {}
+    for model_name, result in all_results.items():
+        if ('test_metrics' in result and 
+            result['test_metrics']['num_predictions'] > 0 and
+            len(result['test_metrics'].get('true_times', [])) > 0):
+            models_data[model_name] = result['test_metrics']
+    
+    if not models_data:
+        print("No valid data for time error distribution plots")
+        return
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig.suptitle(f'Time Error Distribution Analysis - {dataset_name.upper()}', fontsize=16)
+    
+    colors = ['red' if name == 'SurF' else f'C{i}' for i, name in enumerate(models_data.keys())]
+    
+    # Plot 1: Absolute errors
+    ax1 = axes[0, 0]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        errors = np.abs(pred_times - true_times)
+        
+        ax1.hist(errors, bins=50, alpha=0.6, density=True, 
+                label=model_name, color=colors[i])
+    
+    ax1.set_xlabel('Absolute Time Error')
+    ax1.set_ylabel('Density')
+    ax1.set_title('Absolute Time Error Distribution')
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+    
+    # Plot 2: Relative errors
+    ax2 = axes[0, 1]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        relative_errors = (pred_times - true_times) / (true_times + 1e-8)
+        
+        # Filter extreme outliers
+        filtered_errors = relative_errors[np.abs(relative_errors) < 3]
+        
+        ax2.hist(filtered_errors, bins=50, alpha=0.6, density=True, 
+                label=model_name, color=colors[i])
+    
+    ax2.set_xlabel('Relative Time Error')
+    ax2.set_ylabel('Density')
+    ax2.set_title('Relative Time Error Distribution')
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    
+    # Plot 3: Cumulative errors
+    ax3 = axes[1, 0]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        errors = np.abs(pred_times - true_times)
+        
+        sorted_errors = np.sort(errors)
+        cumulative = np.arange(1, len(sorted_errors) + 1) / len(sorted_errors)
+        
+        ax3.plot(sorted_errors, cumulative, label=model_name, 
+                color=colors[i], linewidth=2)
+    
+    ax3.set_xlabel('Absolute Time Error')
+    ax3.set_ylabel('Cumulative Probability')
+    ax3.set_title('Cumulative Error Distribution')
+    ax3.set_xscale('log')
+    ax3.legend()
+    ax3.grid(True, alpha=0.3)
+    
+    # Plot 4: Box plot
+    ax4 = axes[1, 1]
+    error_data = []
+    labels = []
+    for model_name, data in models_data.items():
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        errors = np.abs(pred_times - true_times)
+        
+        # Filter extreme outliers for box plot
+        filtered_errors = errors[errors < np.percentile(errors, 95)]
+        error_data.append(filtered_errors)
+        labels.append(model_name)
+    
+    bp = ax4.boxplot(error_data, labels=labels, patch_artist=True)
+    for patch, color in zip(bp['boxes'], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.6)
+    
+    ax4.set_ylabel('Absolute Time Error')
+    ax4.set_title('Error Distribution Box Plot')
+    ax4.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, f'time_error_distribution_{dataset_name}.png'), 
+                dpi=300, bbox_inches='tight')
+    plt.close()
+    
+    print(f"Time error distribution plots saved to {results_dir}")
+
+
+def plot_event_type_radar_analysis(all_results: dict, results_dir: str, dataset_name: str):
+    """Create enhanced radar plots showing per-event-type accuracy and 1/time_rmse with improved presentation"""
+    
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from collections import defaultdict, Counter
+    import os
+    
+    # Set matplotlib parameters for better presentation
+    plt.rcParams.update({
+        'font.size': 12,
+        'axes.titlesize': 16,
+        'axes.labelsize': 14,
+        'xtick.labelsize': 12,
+        'ytick.labelsize': 11,
+        'legend.fontsize': 12,
+        'figure.titlesize': 18,
+        'font.family': 'serif',  # Use serif font for better readability
+        'font.serif': ['Times New Roman', 'DejaVu Serif', 'serif']
+    })
     
     # Extract models with valid data
     models_data = {}
@@ -2184,95 +1917,289 @@ def plot_time_error_distribution(all_results: dict, results_dir: str, dataset_na
             models_data[model_name] = result['test_metrics']
     
     if not models_data:
-        print("No valid data for error distribution plot")
+        print("No valid data for radar plots")
         return
     
-    model_names = list(models_data.keys())
-    
-    # Create single subplot figure
-    fig, ax = plt.subplots(1, 1, figsize=(10, 6))
-
-    
-    # Color scheme - highlight SurF in red
-    colors = ['red' if name == 'SurF' else f'C{i}' for i, name in enumerate(model_names)]
-    
-    # Time Prediction Error Distributions
-    for i, (model_name, data) in enumerate(models_data.items()):
-        true_times = np.array(data['true_times'])
-        pred_times = np.array(data['pred_times'])
+    # Calculate per-event-type metrics
+    def calculate_per_type_metrics(true_times, pred_times, true_types, pred_types):
+        """Calculate accuracy and 1/rmse per event type"""
+        type_metrics = defaultdict(lambda: {'correct': 0, 'total': 0, 'time_errors': []})
         
-        # Calculate relative errors to handle different scales
-        relative_errors = (pred_times - true_times) / (true_times + 1e-8)
+        for i in range(len(true_types)):
+            event_type = true_types[i]
+            
+            # Type accuracy
+            if pred_types[i] == true_types[i]:
+                type_metrics[event_type]['correct'] += 1
+            type_metrics[event_type]['total'] += 1
+            
+            # Time error
+            time_error = abs(pred_times[i] - true_times[i])
+            type_metrics[event_type]['time_errors'].append(time_error)
         
-        # Filter extreme outliers (remove top and bottom 2.5% for better visualization)
-        lower_percentile = np.percentile(relative_errors, 2.5)
-        upper_percentile = np.percentile(relative_errors, 97.5)
-        filtered_errors = relative_errors[
-            (relative_errors >= lower_percentile) & 
-            (relative_errors <= upper_percentile)
-        ]
+        # Calculate final metrics
+        per_type_accuracy = {}
+        per_type_inv_rmse = {}
         
-        color = colors[i]
-        ax.hist(filtered_errors, bins=40, alpha=0.6, density=True, 
-                label=model_name, color=color, edgecolor='white', linewidth=0.5)
+        for event_type, metrics in type_metrics.items():
+            # Accuracy
+            accuracy = metrics['correct'] / metrics['total'] if metrics['total'] > 0 else 0
+            per_type_accuracy[event_type] = accuracy
+            
+            # 1/RMSE (higher is better)
+            if metrics['time_errors']:
+                rmse = np.sqrt(np.mean(np.array(metrics['time_errors'])**2))
+                inv_rmse = 1 / (rmse + 1e-8)  # Add small epsilon to avoid division by zero
+            else:
+                inv_rmse = 0
+            per_type_inv_rmse[event_type] = inv_rmse
+        
+        return per_type_accuracy, per_type_inv_rmse
     
-    ax.set_xlabel('Relative Time Prediction Error (Pred-True)/True', fontsize=12)
-    ax.set_ylabel('Density', fontsize=12)
-    ax.set_title('Time Prediction Error Distribution', fontsize=13, pad=15)
+    # Get all event types across all models
+    all_event_types = set()
+    model_type_metrics = {}
     
-    # Add vertical line at zero (perfect prediction)
-    ax.axvline(x=0, color='black', linestyle='--', alpha=0.7, 
-               linewidth=2, label='Perfect Prediction')
-    
-    # Customize legend
-    ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=10)
-    ax.grid(True, alpha=0.3)
-    
-    # Add some statistics as text
-    stats_text = []
     for model_name, data in models_data.items():
         true_times = np.array(data['true_times'])
         pred_times = np.array(data['pred_times'])
-        relative_errors = (pred_times - true_times) / (true_times + 1e-8)
+        true_types = np.array(data['true_types'])
+        pred_types = np.array(data['pred_types'])
         
-        mae = np.mean(np.abs(relative_errors))
-        rmse = np.sqrt(np.mean(relative_errors**2))
-        bias = np.mean(relative_errors)
+        all_event_types.update(true_types)
         
-        stats_text.append(f"{model_name}: MAE={mae:.3f}, RMSE={rmse:.3f}, Bias={bias:.3f}")
+        accuracy_per_type, inv_rmse_per_type = calculate_per_type_metrics(
+            true_times, pred_times, true_types, pred_types
+        )
+        
+        model_type_metrics[model_name] = {
+            'accuracy': accuracy_per_type,
+            'inv_rmse': inv_rmse_per_type
+        }
     
-    # # Add statistics text box
-    # textstr = '\n'.join(stats_text)
-    # props = dict(boxstyle='round', facecolor='wheat', alpha=0.8)
-    # ax.text(0.02, 0.98, textstr, transform=ax.transAxes, fontsize=9,
-    #         verticalalignment='top', bbox=props)
+    # Sort event types for consistent ordering
+    event_types = sorted(list(all_event_types))
     
-    plt.tight_layout()
+    # Filter event types that have predictions for any model
+    final_event_types = []
+    for event_type in event_types:
+        has_predictions = False
+        for model_name in list(model_type_metrics.keys()):
+            if (event_type in model_type_metrics[model_name]['accuracy'] and 
+                model_type_metrics[model_name]['accuracy'][event_type] > 0):
+                has_predictions = True
+                break
+        if has_predictions:
+            final_event_types.append(event_type)
     
-    # Save the plot
-    plt.savefig(os.path.join(results_dir, f'time_error_distribution_{dataset_name}.png'), 
-                dpi=300, bbox_inches='tight')
-    plt.savefig(os.path.join(results_dir, f'time_error_distribution_{dataset_name}.svg'), 
-                format='svg', bbox_inches='tight')
+    event_types = final_event_types
+    
+    if len(event_types) < 3:
+        print(f"Not enough populated event types ({len(event_types)}) for meaningful radar plot")
+        print(f"Available event types: {event_types}")
+        return
+    
+    # Create enhanced radar plot with better spacing
+    fig = plt.figure(figsize=(20, 10))
+    
+    # Main title with better formatting
+    fig.suptitle(f'Per-Event-Type Performance Analysis\n{dataset_name.upper()} Dataset', 
+                fontsize=20, fontweight='bold', y=0.95)
+    
+    # Create subplots with better spacing
+    ax1 = plt.subplot(121, projection='polar')
+    ax2 = plt.subplot(122, projection='polar')
+    
+    # Enhanced color scheme and styling
+    model_names = list(model_type_metrics.keys())
+    
+    # Professional color palette - highlight SurF distinctly
+    colors = []
+    markers = []
+    linestyles = []
+    linewidths = []
+    
+    for i, name in enumerate(model_names):
+        if name == 'SurF':
+            colors.append('#E31A1C')  # Bright red for SurF
+            markers.append('o')
+            linestyles.append('-')
+            linewidths.append(3)
+        elif name == 'RMTPP':
+            colors.append('#1F78B4')  # Blue
+            markers.append('s')
+            linestyles.append('--')
+            linewidths.append(2.5)
+        elif name == 'NHP':
+            colors.append('#33A02C')  # Green
+            markers.append('^')
+            linestyles.append('-.')
+            linewidths.append(2.5)
+        else:
+            colors.append(f'C{i}')
+            markers.append('o')
+            linestyles.append('-')
+            linewidths.append(2)
+    
+    # Calculate angles for radar plot
+    angles = np.linspace(0, 2 * np.pi, len(event_types), endpoint=False)
+    angles = np.concatenate((angles, [angles[0]]))  # Complete the circle
+    
+    # Plot 1: Type Prediction Accuracy
+    ax1.set_title('Type Prediction Accuracy\nby Event Type', 
+                  pad=30, fontsize=16, fontweight='bold')
+    
+    for i, model_name in enumerate(model_names):
+        model_metrics = model_type_metrics[model_name]
+        
+        # Get accuracy values for each event type
+        accuracy_values = []
+        for event_type in event_types:
+            accuracy = model_metrics['accuracy'].get(event_type, 0)
+            accuracy_values.append(accuracy)
+        
+        # Close the polygon
+        accuracy_values = accuracy_values + [accuracy_values[0]]
+        
+        # Plot with enhanced styling
+        ax1.plot(angles, accuracy_values, 
+                marker=markers[i], linewidth=linewidths[i], 
+                label=model_name, color=colors[i], 
+                linestyle=linestyles[i], markersize=8,
+                markerfacecolor=colors[i], markeredgecolor='white',
+                markeredgewidth=1.5, alpha=0.9)
+        
+        # Fill area with transparency
+        ax1.fill(angles, accuracy_values, alpha=0.15, color=colors[i])
+    
+    # Enhanced customization for accuracy plot
+    ax1.set_xticks(angles[:-1])
+    
+    # Better event type labels
+    event_labels = [f'Event\nType {t}' for t in event_types]
+    ax1.set_xticklabels(event_labels, fontsize=15, fontweight='bold')
+    
+    # Y-axis configuration
+    ax1.set_ylim(0, 1)
+    ax1.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax1.set_yticklabels(['20%', '40%', '60%', '80%', '100%'], 
+                       fontsize=14, fontweight='bold')
+    
+    # Enhanced grid
+    ax1.grid(True, alpha=0.4, linewidth=1.2)
+    ax1.set_facecolor('#fafafa')  # Light background
+    
+    # Better legend positioning and styling
+    legend1 = ax1.legend(loc='center', bbox_to_anchor=(0.5, -0.15), 
+                        ncol=len(model_names), fontsize=16, 
+                        frameon=True, fancybox=True, shadow=True,
+                        framealpha=0.9, edgecolor='black')
+    legend1.get_frame().set_facecolor('white')
+    
+    # Plot 2: 1/Time RMSE (higher is better)
+    ax2.set_title('Time Prediction Quality\n(1/RMSE) by Event Type', 
+                  pad=30, fontsize=16, fontweight='bold')
+    
+    # Normalize 1/RMSE values to [0, 1] range for better visualization
+    all_inv_rmse_values = []
+    for model_name in model_names:
+        model_metrics = model_type_metrics[model_name]
+        for event_type in event_types:
+            inv_rmse = model_metrics['inv_rmse'].get(event_type, 0)
+            all_inv_rmse_values.append(inv_rmse)
+    
+    max_inv_rmse = max(all_inv_rmse_values) if all_inv_rmse_values else 1.0
+    
+    for i, model_name in enumerate(model_names):
+        model_metrics = model_type_metrics[model_name]
+        
+        # Get normalized 1/RMSE values for each event type
+        inv_rmse_values = []
+        for event_type in event_types:
+            inv_rmse = model_metrics['inv_rmse'].get(event_type, 0)
+            normalized_inv_rmse = inv_rmse / max_inv_rmse if max_inv_rmse > 0 else 0
+            inv_rmse_values.append(normalized_inv_rmse)
+        
+        # Close the polygon
+        inv_rmse_values = inv_rmse_values + [inv_rmse_values[0]]
+        
+        # Plot with enhanced styling
+        ax2.plot(angles, inv_rmse_values, 
+                marker=markers[i], linewidth=linewidths[i], 
+                label=model_name, color=colors[i], 
+                linestyle=linestyles[i], markersize=8,
+                markerfacecolor=colors[i], markeredgecolor='white',
+                markeredgewidth=1.5, alpha=0.9)
+        
+        # Fill area with transparency
+        ax2.fill(angles, inv_rmse_values, alpha=0.15, color=colors[i])
+    
+    # Enhanced customization for 1/RMSE plot
+    ax2.set_xticks(angles[:-1])
+    ax2.set_xticklabels(event_labels, fontsize=13, fontweight='bold')
+    
+    # Y-axis configuration with percentage labels
+    ax2.set_ylim(0, 1)
+    ax2.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax2.set_yticklabels(['20%', '40%', '60%', '80%', '100%'], 
+                       fontsize=12, fontweight='bold')
+    
+    # Enhanced grid
+    ax2.grid(True, alpha=0.4, linewidth=1.2)
+    ax2.set_facecolor('#fafafa')  # Light background
+    
+    # Better legend positioning and styling
+    legend2 = ax2.legend(loc='center', bbox_to_anchor=(0.5, -0.15), 
+                        ncol=len(model_names), fontsize=14, 
+                        frameon=True, fancybox=True, shadow=True,
+                        framealpha=0.9, edgecolor='black')
+    legend2.get_frame().set_facecolor('white')
+    
+    # Add subtitle explaining the metrics
+    fig.text(0.5, 0.02, 
+            'Left: Higher accuracy is better (perfect prediction = 100%)\n' +
+            'Right: Higher 1/RMSE is better (lower time errors = higher values)', 
+            ha='center', fontsize=12, style='italic', color='gray')
+    
+    # Adjust layout with more space
+    plt.tight_layout(rect=[0, 0.08, 1, 0.92])
+    
+    # Save the plots with high quality
+    plt.savefig(os.path.join(results_dir, f'event_type_radar_analysis_{dataset_name}.png'), 
+                dpi=300, bbox_inches='tight', facecolor='white', edgecolor='none')
+    plt.savefig(os.path.join(results_dir, f'event_type_radar_analysis_{dataset_name}.svg'), 
+                format='svg')
     plt.close()
     
-    print(f"Time error distribution plot saved to {results_dir}")
+    # Reset matplotlib parameters
+    plt.rcParams.update(plt.rcParamsDefault)
     
-    # Print summary statistics
-    print(f"\nTime Prediction Error Statistics for {dataset_name}:")
-    print("-" * 50)
-    for model_name, data in models_data.items():
-        true_times = np.array(data['true_times'])
-        pred_times = np.array(data['pred_times'])
-        relative_errors = (pred_times - true_times) / (true_times + 1e-8)
+    print(f"Enhanced event type radar analysis plots saved to {results_dir}")
+    
+    # Enhanced summary statistics table
+    print(f"\nPer-Event-Type Performance Summary for {dataset_name}:")
+    print("=" * 85)
+    print(f"{'Model':<10} {'Event Type':<12} {'Accuracy':<12} {'1/RMSE':<12} {'Sample Count':<15}")
+    print("=" * 85)
+    
+    for model_name in model_names:
+        for event_type in event_types:
+            accuracy = model_type_metrics[model_name]['accuracy'].get(event_type, 0)
+            inv_rmse = model_type_metrics[model_name]['inv_rmse'].get(event_type, 0)
+            
+            # Get sample count for this event type
+            data = models_data[model_name]
+            true_types = np.array(data['true_types'])
+            sample_count = np.sum(true_types == event_type)
+            
+            # Highlight SurF results
+            if model_name == 'SurF':
+                print(f">>> {model_name:<7} {event_type:<12} {accuracy:<12.3f} {inv_rmse:<12.3f} {sample_count:<15}")
+            else:
+                print(f"{model_name:<10} {event_type:<12} {accuracy:<12.3f} {inv_rmse:<12.3f} {sample_count:<15}")
         
-        mae = np.mean(np.abs(relative_errors))
-        rmse = np.sqrt(np.mean(relative_errors**2))
-        bias = np.mean(relative_errors)
-        median_error = np.median(relative_errors)
-        
-        print(f"{model_name:>12}: MAE={mae:6.3f}, RMSE={rmse:6.3f}, "
-              f"Bias={bias:7.3f}, Median={median_error:7.3f}")
+        if model_name != model_names[-1]:  # Add separator between models
+            print("-" * 85)
 def create_individual_model_histograms(models_data: dict, results_dir: str, dataset_name: str, colors: list):
     """Create separate detailed histogram plots for each model"""
     
@@ -2341,7 +2268,7 @@ def create_individual_model_histograms(models_data: dict, results_dir: str, data
         plt.savefig(os.path.join(results_dir, f'{model_name}_detailed_distributions_{dataset_name}.png'), 
                     dpi=300, bbox_inches='tight')
         plt.savefig(os.path.join(results_dir, f'{model_name}_detailed_distributions_{dataset_name}.svg'), 
-                    format='svg', bbox_inches='tight')
+                    format='svg')
         plt.close()
     
     print(f"Individual model distribution plots saved to {results_dir}")
@@ -2351,10 +2278,10 @@ def main():
     # CHANGE: Configuration for full test data evaluation
     dataset_name = 'taxi'  # Change as needed
     config = {
-        'data_dir': '../data',
+        'data_dir': './data',
         'dataset_name': dataset_name,
         'results_dir': f'results/full_test_surf_vs_baselines_{dataset_name}',  # Changed name
-        'hidden_dim': 128,
+        'hidden_dim': 32,
         'num_heads': 4,
         'num_layers': 2,
         'dropout': 0.1,
@@ -2429,10 +2356,8 @@ def main():
     else:
         print("⚠️ Warning: Models used different test data!")
     
-    # Create comprehensive comparison plots
-    plot_comprehensive_comparison(all_results, config['results_dir'], config['dataset_name'])
     plot_time_error_distribution(all_results, config['results_dir'], config['dataset_name'])
-    
+    plot_event_type_radar_analysis(all_results, config['results_dir'], config['dataset_name'])
     # Print final comprehensive summary
     print(f"\n📊 COMPREHENSIVE COMPARISON SUMMARY - FULL TEST DATA")
     print("="*100)
@@ -2469,6 +2394,218 @@ def main():
     print("   - Consistent data splits across all models") 
     print("   - Time Rescaling Theorem validation for SurF on ALL sequences")
 
-
+def plot_event_type_radar_analysis(all_results: dict, results_dir: str, dataset_name: str):
+    """Create radar plots showing per-event-type accuracy and 1/time_rmse"""
+    
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from collections import defaultdict, Counter
+    import os
+    
+    # Extract models with valid data
+    models_data = {}
+    for model_name, result in all_results.items():
+        if ('test_metrics' in result and 
+            result['test_metrics']['num_predictions'] > 0 and
+            len(result['test_metrics'].get('true_times', [])) > 0):
+            models_data[model_name] = result['test_metrics']
+    
+    if not models_data:
+        print("No valid data for radar plots")
+        return
+    
+    # Calculate per-event-type metrics
+    def calculate_per_type_metrics(true_times, pred_times, true_types, pred_types):
+        """Calculate accuracy and 1/rmse per event type"""
+        type_metrics = defaultdict(lambda: {'correct': 0, 'total': 0, 'time_errors': []})
+        
+        for i in range(len(true_types)):
+            event_type = true_types[i]
+            
+            # Type accuracy
+            if pred_types[i] == true_types[i]:
+                type_metrics[event_type]['correct'] += 1
+            type_metrics[event_type]['total'] += 1
+            
+            # Time error
+            time_error = abs(pred_times[i] - true_times[i])
+            type_metrics[event_type]['time_errors'].append(time_error)
+        
+        # Calculate final metrics
+        per_type_accuracy = {}
+        per_type_inv_rmse = {}
+        
+        for event_type, metrics in type_metrics.items():
+            # Accuracy
+            accuracy = metrics['correct'] / metrics['total'] if metrics['total'] > 0 else 0
+            per_type_accuracy[event_type] = accuracy
+            
+            # 1/RMSE (higher is better)
+            if metrics['time_errors']:
+                rmse = np.sqrt(np.mean(np.array(metrics['time_errors'])**2))
+                inv_rmse = 1 / (rmse + 1e-8)  # Add small epsilon to avoid division by zero
+            else:
+                inv_rmse = 0
+            per_type_inv_rmse[event_type] = inv_rmse
+        
+        return per_type_accuracy, per_type_inv_rmse
+    
+    # Get all event types across all models
+    all_event_types = set()
+    model_type_metrics = {}
+    
+    for model_name, data in models_data.items():
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        true_types = np.array(data['true_types'])
+        pred_types = np.array(data['pred_types'])
+        
+        all_event_types.update(true_types)
+        
+        accuracy_per_type, inv_rmse_per_type = calculate_per_type_metrics(
+            true_times, pred_times, true_types, pred_types
+        )
+        
+        model_type_metrics[model_name] = {
+            'accuracy': accuracy_per_type,
+            'inv_rmse': inv_rmse_per_type
+        }
+    
+    # Sort event types for consistent ordering
+    event_types = sorted(list(all_event_types))
+    
+    # Also remove event types that have no predictions for any model
+    final_event_types = []
+    for event_type in event_types:
+        has_predictions = False
+        for model_name in list(model_type_metrics.keys()):
+            if (event_type in model_type_metrics[model_name]['accuracy'] and 
+                model_type_metrics[model_name]['accuracy'][event_type] > 0):
+                has_predictions = True
+                break
+        if has_predictions:
+            final_event_types.append(event_type)
+    
+    event_types = final_event_types
+    
+    if len(event_types) < 3:
+        print(f"Not enough populated event types ({len(event_types)}) for meaningful radar plot")
+        print(f"Available event types: {event_types}")
+        return
+    
+    # Create radar plot
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 8), subplot_kw=dict(projection='polar'))
+    fig.suptitle(f'Per-Event-Type Performance Analysis - {dataset_name.upper()}', fontsize=16, y=0.98)
+    
+    # Colors for models - highlight SurF in red
+    colors = ['red' if name == 'SurF' else f'C{i}' for i, name in enumerate(list(model_type_metrics.keys()))]
+    linestyles = ['-', '--', '-.', ':']
+    
+    # Calculate angles for radar plot
+    angles = np.linspace(0, 2 * np.pi, len(event_types), endpoint=False)
+    angles = np.concatenate((angles, [angles[0]]))  # Complete the circle
+    
+    # Plot 1: Type Prediction Accuracy
+    ax1.set_title('Type Prediction Accuracy by Event Type', pad=20, fontsize=14)
+    
+    for i, model_name in enumerate(list(model_type_metrics.keys())):
+        model_metrics = model_type_metrics[model_name]
+        
+        # Get accuracy values for each event type
+        accuracy_values = []
+        for event_type in event_types:
+            accuracy = model_metrics['accuracy'].get(event_type, 0)
+            accuracy_values.append(accuracy)
+        
+        # Close the polygon
+        accuracy_values = accuracy_values + [accuracy_values[0]]
+        
+        # Plot
+        color = colors[i]
+        linestyle = linestyles[i % len(linestyles)]
+        ax1.plot(angles, accuracy_values, 'o-', linewidth=2, label=model_name, 
+                color=color, linestyle=linestyle, markersize=6)
+        ax1.fill(angles, accuracy_values, alpha=0.15, color=color)
+    
+    # Customize accuracy plot
+    ax1.set_xticks(angles[:-1])
+    ax1.set_xticklabels([f'Type {t}' for t in event_types], fontsize=10)
+    ax1.set_ylim(0, 1)
+    ax1.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax1.set_yticklabels(['0.2', '0.4', '0.6', '0.8', '1.0'], fontsize=9)
+    ax1.grid(True, alpha=0.3)
+    ax1.legend(loc='upper right', bbox_to_anchor=(1.2, 1.0), fontsize=10)
+    
+    # Plot 2: 1/Time RMSE (higher is better)
+    ax2.set_title('Time Prediction Quality (1/RMSE) by Event Type', pad=20, fontsize=14)
+    
+    # First, normalize 1/RMSE values to [0, 1] range for better visualization
+    all_inv_rmse_values = []
+    for model_name in list(model_type_metrics.keys()):
+        model_metrics = model_type_metrics[model_name]
+        for event_type in event_types:
+            inv_rmse = model_metrics['inv_rmse'].get(event_type, 0)
+            all_inv_rmse_values.append(inv_rmse)
+    
+    max_inv_rmse = max(all_inv_rmse_values) if all_inv_rmse_values else 1.0
+    
+    for i, model_name in enumerate(list(model_type_metrics.keys())):
+        model_metrics = model_type_metrics[model_name]
+        
+        # Get normalized 1/RMSE values for each event type
+        inv_rmse_values = []
+        for event_type in event_types:
+            inv_rmse = model_metrics['inv_rmse'].get(event_type, 0)
+            normalized_inv_rmse = inv_rmse / max_inv_rmse if max_inv_rmse > 0 else 0
+            inv_rmse_values.append(normalized_inv_rmse)
+        
+        # Close the polygon
+        inv_rmse_values = inv_rmse_values + [inv_rmse_values[0]]
+        
+        # Plot
+        color = colors[i]
+        linestyle = linestyles[i % len(linestyles)]
+        ax2.plot(angles, inv_rmse_values, 'o-', linewidth=2, label=model_name, 
+                color=color, linestyle=linestyle, markersize=6)
+        ax2.fill(angles, inv_rmse_values, alpha=0.15, color=color)
+    
+    # Customize 1/RMSE plot
+    ax2.set_xticks(angles[:-1])
+    ax2.set_xticklabels([f'Type {t}' for t in event_types], fontsize=10)
+    ax2.set_ylim(0, 1)
+    ax2.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax2.set_yticklabels(['0.2', '0.4', '0.6', '0.8', '1.0'], fontsize=9)
+    ax2.grid(True, alpha=0.3)
+    ax2.legend(loc='upper right', bbox_to_anchor=(1.2, 1.0), fontsize=10)
+    
+    plt.tight_layout()
+    
+    # Save the plots
+    plt.savefig(os.path.join(results_dir, f'event_type_radar_analysis_{dataset_name}.png'), 
+                dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(results_dir, f'event_type_radar_analysis_{dataset_name}.svg'), 
+                format='svg')
+    plt.close()
+    
+    print(f"Event type radar analysis plots saved to {results_dir}")
+    
+    # Print summary statistics
+    print(f"\nPer-Event-Type Performance Summary for {dataset_name}:")
+    print("-" * 80)
+    print(f"{'Model':<8} {'Event Type':<10} {'Accuracy':<10} {'1/RMSE':<10} {'Sample Count':<12}")
+    print("-" * 80)
+    
+    for model_name in list(model_type_metrics.keys()):
+        for event_type in event_types:
+            accuracy = model_type_metrics[model_name]['accuracy'].get(event_type, 0)
+            inv_rmse = model_type_metrics[model_name]['inv_rmse'].get(event_type, 0)
+            
+            # Get sample count for this event type
+            data = models_data[model_name]
+            true_types = np.array(data['true_types'])
+            sample_count = np.sum(true_types == event_type)
+            
+            print(f"{model_name:<8} {event_type:<10} {accuracy:<10.3f} {inv_rmse:<10.3f} {sample_count:<12}")
+        print("-" * 80)
 if __name__ == "__main__":
     main()
