@@ -2276,16 +2276,16 @@ def main():
     """Enhanced main function with FULL test data evaluation"""
     
     # CHANGE: Configuration for full test data evaluation
-    dataset_name = 'taxi'  # Change as needed
+    dataset_name = 'retweet'  # Change as needed
     config = {
-        'data_dir': './data',
+        'data_dir': '../data',
         'dataset_name': dataset_name,
         'results_dir': f'results/full_test_surf_vs_baselines_{dataset_name}',  # Changed name
-        'hidden_dim': 32,
+        'hidden_dim': 64,
         'num_heads': 4,
         'num_layers': 2,
         'dropout': 0.1,
-        'num_epochs': 20,
+        'num_epochs': 100,
         'batch_size': 32,
         'learning_rate': 1e-3,
         'weight_decay': 1e-4,
