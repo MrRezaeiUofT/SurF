@@ -2276,7 +2276,7 @@ def main():
     """Enhanced main function with FULL test data evaluation"""
     
     # CHANGE: Configuration for full test data evaluation
-    dataset_name = 'retweet'  # Change as needed
+    dataset_name = 'earthquake'  # Change as needed
     config = {
         'data_dir': '../data',
         'dataset_name': dataset_name,
