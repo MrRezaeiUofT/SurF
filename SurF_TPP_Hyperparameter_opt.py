@@ -600,10 +600,10 @@ def main():
     # Configuration
     config = {
         'data_dir': '../data',
-        'dataset_name': 'earthquake',  # Change to your dataset
+        'dataset_name': 'stackoverflow',  # Change to your dataset
         'results_dir': 'hyperopt_results',
-        'n_trials': 10,
-        'timeout': 3600,  # 1 hour
+        'n_trials': 20,
+        'timeout': 3600*20,  # 1 hour
         'random_seed': 42
     }
     
