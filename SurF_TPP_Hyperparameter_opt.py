@@ -58,10 +58,10 @@ FIXED_PARAMS = {
 
 # Search space for optimized parameters
 SEARCH_SPACE = {
-    'hidden_dim': [32, 64, 128, 256, 512],
-    'num_layers': [1, 2, 3, 4],
+    'hidden_dim': [ 128, 256, 512,1024],
+    'num_layers': [2, 3, 4,5],
     'batch_size': [16, 32, 64, 128], 
-    'learning_rate': (1e-5, 1e-2)  # log scale range
+    'learning_rate': (1e-5, 1e-3)  # log scale range
 }
 
 
@@ -161,7 +161,7 @@ class SurfOptimizer:
                 'results_dir': str(trial_dir),
                 'device': self.device,
                 'random_seed': self.random_seed,
-                'num_epochs': 100,  # Reduced for optimization speed
+                'num_epochs': 30,  # Reduced for optimization speed
                 'eval_interval': 5,
                 'print_interval': 99999,  # Suppress frequent printing
                 **opt_params,
@@ -215,7 +215,7 @@ class SurfOptimizer:
             test_metrics = trainer.evaluate(self.loader, 'test', opt_params['batch_size'])
             
             # Calculate objective score (average of both metrics)
-            objective_score = (test_metrics['time_rmse'] + test_metrics['type_error_rate']) / 2.0
+            objective_score = (test_metrics['time_rmse']+1.2 + test_metrics['type_error_rate']*.8) / 2.0
             
             # Store trial results
             trial_result = {
@@ -600,7 +600,7 @@ def main():
     # Configuration
     config = {
         'data_dir': '../data',
-        'dataset_name': 'stackoverflow',  # Change to your dataset
+        'dataset_name': 'retweet',  # Change to your dataset
         'results_dir': 'hyperopt_results',
         'n_trials': 20,
         'timeout': 3600*20,  # 1 hour

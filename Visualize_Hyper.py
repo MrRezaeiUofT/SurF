@@ -89,7 +89,7 @@ def load_and_plot_results(json_filename,dataset):
 # Main execution
 if __name__ == "__main__":
     # Replace 'your_file.json' with the actual filename
-    dataset='earthquake'
+    dataset='retweet'
     json_file = f'hyperopt_results/surf_hyperopt_{dataset}/all_trials_{dataset}.json'  # Change this to your actual JSON filename
     
     try:

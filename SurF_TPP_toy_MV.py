@@ -176,8 +176,8 @@ class MultivariateSurFModel(nn.Module):
         super().__init__()
         self.num_channels = num_channels
         self.hidden_dim = hidden_dim
-        self.lambda_base = 0.01  # Minimum intensity
-        self.lambda_max = 50.0   # Maximum intensity
+        self.lambda_base = 0.001  # Minimum intensity
+        self.lambda_max = 10.0   # Maximum intensity
         
         # Channel embeddings
         self.channel_embedding = nn.Embedding(num_channels + 1, hidden_dim)

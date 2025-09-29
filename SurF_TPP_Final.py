@@ -1,4 +1,3 @@
-
 # Add these imports at the top of your file
 import numpy as np
 import torch
@@ -57,12 +56,14 @@ class TPPDataLoader:
         dev_path = os.path.join(self.data_dir, self.dataset_name, 'dev.pkl')
         test_path = os.path.join(self.data_dir, self.dataset_name, 'test.pkl')
         
+        load_kwargs = {'encoding': 'latin1'} if self.dataset_name == 'retweet' else {}
+        
         with open(train_path, 'rb') as f:
-            train_dict = pickle.load(f)
+            train_dict = pickle.load(f, **load_kwargs)
         with open(dev_path, 'rb') as f:
-            dev_dict = pickle.load(f)
+            dev_dict = pickle.load(f, **load_kwargs)
         with open(test_path, 'rb') as f:
-            test_dict = pickle.load(f)
+            test_dict = pickle.load(f, **load_kwargs)
         
         # Extract sequences from dictionary format
         train_raw = train_dict['train'] if 'train' in train_dict else train_dict['sequences']
@@ -948,7 +949,7 @@ class UnifiedTrainer:
                     type_loss = self._compute_vectorized_type_loss(
                         type_logits, event_types, lengths, batch_size
                     )
-                    total_loss = nll + 0.5 * type_loss
+                    total_loss = nll + 0.2 * type_loss
                 else:
                     # Fallback (shouldn't happen with corrected SurF)
                     total_loss = self._compute_basic_nll(intensity, event_times, event_types, lengths)
@@ -1507,6 +1508,276 @@ def run_experiment(model_class, model_name: str, config: dict):
     
     print(f"Results saved to {results_file}")
     return results
+def plot_distribution_histograms(all_results: dict, results_dir: str, dataset_name: str):
+    """Create detailed histogram comparisons of inter-arrival times and event types"""
+    
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    import numpy as np
+    from collections import Counter
+    import os
+    
+    plt.style.use('default')
+    sns.set_palette("husl")
+    
+    # Extract models with valid data
+    models_data = {}
+    for model_name, result in all_results.items():
+        if ('test_metrics' in result and 
+            result['test_metrics']['num_predictions'] > 0 and
+            len(result['test_metrics'].get('true_times', [])) > 0):
+            models_data[model_name] = result['test_metrics']
+    
+    if not models_data:
+        print("No valid data for histogram plots")
+        return
+    
+    n_models = len(models_data)
+    model_names = list(models_data.keys())
+    
+    # Create figure with subplots
+    fig, axes = plt.subplots(3, 2, figsize=(16, 18))
+    fig.suptitle(f'Distribution Analysis - {dataset_name.upper()} Dataset', fontsize=16, y=0.98)
+    
+    # Color scheme - highlight SurF in red
+    colors = ['red' if name == 'SurF' else f'C{i}' for i, name in enumerate(model_names)]
+    
+    # 1. Inter-arrival Time Distributions (Linear Scale)
+    ax1 = axes[0, 0]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        
+        # Filter extreme outliers for better visualization (remove top 5%)
+        true_times_filtered = true_times[true_times < np.percentile(true_times, 95)]
+        pred_times_filtered = pred_times[pred_times < np.percentile(pred_times, 95)]
+        
+        color = colors[i]
+        ax1.hist(true_times_filtered, bins=40, alpha=0.4, density=True, 
+                label=f'{model_name} True', color=color, histtype='stepfilled')
+        ax1.hist(pred_times_filtered, bins=40, alpha=0.7, density=True, 
+                label=f'{model_name} Pred', color=color, histtype='step', linewidth=2, linestyle='--')
+    
+    ax1.set_xlabel('Inter-arrival Time')
+    ax1.set_ylabel('Density')
+    ax1.set_title('Inter-arrival Time Distributions (Linear Scale)')
+    ax1.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+    ax1.grid(True, alpha=0.3)
+    
+    # 2. Inter-arrival Time Distributions (Log Scale)
+    ax2 = axes[0, 1]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        
+        # Add small epsilon to avoid log(0)
+        true_log = np.log(true_times + 1e-8)
+        pred_log = np.log(pred_times + 1e-8)
+        
+        color = colors[i]
+        ax2.hist(true_log, bins=40, alpha=0.4, density=True, 
+                label=f'{model_name} True', color=color, histtype='stepfilled')
+        ax2.hist(pred_log, bins=40, alpha=0.7, density=True, 
+                label=f'{model_name} Pred', color=color, histtype='step', linewidth=2, linestyle='--')
+    
+    ax2.set_xlabel('Log Inter-arrival Time')
+    ax2.set_ylabel('Density')
+    ax2.set_title('Log Inter-arrival Time Distributions')
+    ax2.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+    ax2.grid(True, alpha=0.3)
+    
+    # 3. Event Type Distributions
+    ax3 = axes[1, 0]
+    
+    # Get all unique event types
+    all_true_types = []
+    all_pred_types = []
+    for data in models_data.values():
+        all_true_types.extend(data['true_types'])
+        all_pred_types.extend(data['pred_types'])
+    
+    unique_types = sorted(set(all_true_types + all_pred_types))
+    type_bins = np.arange(min(unique_types), max(unique_types) + 2) - 0.5
+    
+    # Plot type distributions for each model
+    bar_width = 0.8 / (n_models * 2)  # Space for true and pred bars
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_types = np.array(data['true_types'])
+        pred_types = np.array(data['pred_types'])
+        
+        # Count frequencies
+        true_counts = Counter(true_types)
+        pred_counts = Counter(pred_types)
+        
+        # Normalize to probabilities
+        true_total = len(true_types)
+        pred_total = len(pred_types)
+        
+        true_probs = [true_counts[t] / true_total for t in unique_types]
+        pred_probs = [pred_counts[t] / pred_total for t in unique_types]
+        
+        color = colors[i]
+        x_positions = np.arange(len(unique_types))
+        
+        # Plot bars with offset
+        offset = (i * 2 * bar_width) - (n_models * bar_width)
+        ax3.bar(x_positions + offset, true_probs, bar_width, alpha=0.6, 
+               color=color, label=f'{model_name} True')
+        ax3.bar(x_positions + offset + bar_width, pred_probs, bar_width, alpha=0.8, 
+               color=color, label=f'{model_name} Pred', hatch='///')
+    
+    ax3.set_xlabel('Event Type')
+    ax3.set_ylabel('Probability')
+    ax3.set_title('Event Type Distributions')
+    ax3.set_xticks(range(len(unique_types)))
+    ax3.set_xticklabels(unique_types)
+    ax3.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+    ax3.grid(True, alpha=0.3)
+    
+    # 4. Prediction Error Distributions (Time)
+    ax4 = axes[1, 1]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        
+        # Calculate relative errors to handle different scales
+        relative_errors = (pred_times - true_times) / (true_times + 1e-8)
+        
+        # Filter extreme outliers
+        filtered_errors = relative_errors[np.abs(relative_errors) < np.percentile(np.abs(relative_errors), 95)]
+        
+        color = colors[i]
+        ax4.hist(filtered_errors, bins=40, alpha=0.6, density=True, 
+                label=model_name, color=color)
+    
+    ax4.set_xlabel('Relative Time Prediction Error (Pred-True)/True')
+    ax4.set_ylabel('Density')
+    ax4.set_title('Time Prediction Error Distributions')
+    ax4.axvline(x=0, color='black', linestyle='--', alpha=0.7, label='Perfect Prediction')
+    ax4.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+    ax4.grid(True, alpha=0.3)
+    
+    # 5. Cumulative Distribution Function (CDF) - Inter-arrival Times
+    ax5 = axes[2, 0]
+    for i, (model_name, data) in enumerate(models_data.items()):
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        
+        # Calculate CDFs
+        true_sorted = np.sort(true_times)
+        pred_sorted = np.sort(pred_times)
+        
+        true_cdf = np.arange(1, len(true_sorted) + 1) / len(true_sorted)
+        pred_cdf = np.arange(1, len(pred_sorted) + 1) / len(pred_sorted)
+        
+        color = colors[i]
+        ax5.plot(true_sorted, true_cdf, color=color, alpha=0.7, 
+                label=f'{model_name} True', linewidth=2)
+        ax5.plot(pred_sorted, pred_cdf, color=color, alpha=0.9, 
+                label=f'{model_name} Pred', linewidth=2, linestyle='--')
+    
+    ax5.set_xlabel('Inter-arrival Time')
+    ax5.set_ylabel('Cumulative Probability')
+    ax5.set_title('Cumulative Distribution Functions')
+    ax5.set_xscale('log')
+    ax5.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+    ax5.grid(True, alpha=0.3)
+    
+    # 6. Statistical Summary Table
+    ax6 = axes[2, 1]
+    ax6.axis('off')
+    
+    # Create statistical summary
+    summary_data = []
+    headers = ['Model', 'Time Mean', 'Time Std', 'Type Entropy', 'KL Div (Time)', 'KL Div (Type)']
+    
+    for model_name, data in models_data.items():
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        true_types = np.array(data['true_types'])
+        pred_types = np.array(data['pred_types'])
+        
+        # Time statistics
+        pred_mean = np.mean(pred_times)
+        pred_std = np.std(pred_times)
+        
+        # Type entropy
+        type_counts = Counter(pred_types)
+        type_probs = np.array(list(type_counts.values())) / len(pred_types)
+        type_entropy = -np.sum(type_probs * np.log(type_probs + 1e-8))
+        
+        # Simple KL divergence approximations
+        try:
+            # Bin the data for KL calculation
+            bins = np.linspace(min(min(true_times), min(pred_times)), 
+                             max(max(true_times), max(pred_times)), 20)
+            true_hist, _ = np.histogram(true_times, bins=bins, density=True)
+            pred_hist, _ = np.histogram(pred_times, bins=bins, density=True)
+            
+            # Add small epsilon to avoid log(0)
+            true_hist = true_hist + 1e-8
+            pred_hist = pred_hist + 1e-8
+            
+            # Normalize
+            true_hist = true_hist / np.sum(true_hist)
+            pred_hist = pred_hist / np.sum(pred_hist)
+            
+            kl_time = np.sum(pred_hist * np.log(pred_hist / true_hist))
+        except:
+            kl_time = float('inf')
+        
+        try:
+            # Type KL divergence
+            all_types = sorted(set(true_types) | set(pred_types))
+            true_type_counts = Counter(true_types)
+            pred_type_counts = Counter(pred_types)
+            
+            true_type_probs = np.array([true_type_counts[t] / len(true_types) for t in all_types]) + 1e-8
+            pred_type_probs = np.array([pred_type_counts[t] / len(pred_types) for t in all_types]) + 1e-8
+            
+            # Normalize
+            true_type_probs = true_type_probs / np.sum(true_type_probs)
+            pred_type_probs = pred_type_probs / np.sum(pred_type_probs)
+            
+            kl_type = np.sum(pred_type_probs * np.log(pred_type_probs / true_type_probs))
+        except:
+            kl_type = float('inf')
+        
+        summary_data.append([
+            model_name,
+            f"{pred_mean:.3f}",
+            f"{pred_std:.3f}",
+            f"{type_entropy:.3f}",
+            f"{kl_time:.3f}" if kl_time != float('inf') else "∞",
+            f"{kl_type:.3f}" if kl_type != float('inf') else "∞"
+        ])
+    
+    # Create table
+    table = ax6.table(cellText=summary_data, colLabels=headers,
+                     cellLoc='center', loc='center')
+    table.auto_set_font_size(False)
+    table.set_fontsize(9)
+    table.scale(1.2, 1.8)
+    
+    # Highlight SurF row
+    for i, (model_name, _) in enumerate(models_data.items()):
+        if model_name == 'SurF':
+            for j in range(len(headers)):
+                table[(i+1, j)].set_facecolor('#ffcccc')
+    
+    ax6.set_title('Statistical Summary\n(Lower KL divergence = better)', pad=20)
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, f'distribution_histograms_{dataset_name}.png'), 
+                dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(results_dir, f'distribution_histograms_{dataset_name}.svg'), 
+                format='svg')
+    plt.close()
+    
+    print(f"Distribution histogram plots saved to {results_dir}")
+    
+    # Also create individual model plots for detailed analysis
+    create_individual_model_histograms(models_data, results_dir, dataset_name, colors)
 def plot_time_error_distribution(all_results: dict, results_dir: str, dataset_name: str):
     """Plot time error distributions for all models"""
     
@@ -1930,11 +2201,83 @@ def plot_event_type_radar_analysis(all_results: dict, results_dir: str, dataset_
         
         if model_name != model_names[-1]:  # Add separator between models
             print("-" * 85)
+def create_individual_model_histograms(models_data: dict, results_dir: str, dataset_name: str, colors: list):
+    """Create separate detailed histogram plots for each model"""
+    
+    for i, (model_name, data) in enumerate(models_data.items()):
+        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+        fig.suptitle(f'{model_name} - Detailed Distribution Analysis', fontsize=14)
+        
+        true_times = np.array(data['true_times'])
+        pred_times = np.array(data['pred_times'])
+        true_types = np.array(data['true_types'])
+        pred_types = np.array(data['pred_types'])
+        color = colors[i]
+        
+        # 1. Inter-arrival times comparison
+        ax1 = axes[0, 0]
+        ax1.hist(true_times, bins=50, alpha=0.5, density=True, color='blue', label='True')
+        ax1.hist(pred_times, bins=50, alpha=0.7, density=True, color=color, label='Predicted')
+        ax1.set_xlabel('Inter-arrival Time')
+        ax1.set_ylabel('Density')
+        ax1.set_title('Inter-arrival Time Distribution')
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
+        
+        # 2. Q-Q plot
+        ax2 = axes[0, 1]
+        from scipy import stats
+        stats.probplot(pred_times, dist=stats.expon, plot=ax2, fit=True)
+        ax2.set_title('Q-Q Plot vs Exponential Distribution')
+        ax2.grid(True, alpha=0.3)
+        
+        # 3. Event type comparison
+        ax3 = axes[1, 0]
+        unique_types = sorted(set(true_types) | set(pred_types))
+        
+        true_counts = [list(true_types).count(t) for t in unique_types]
+        pred_counts = [list(pred_types).count(t) for t in unique_types]
+        
+        x = np.arange(len(unique_types))
+        width = 0.35
+        
+        ax3.bar(x - width/2, true_counts, width, label='True', alpha=0.7, color='blue')
+        ax3.bar(x + width/2, pred_counts, width, label='Predicted', alpha=0.7, color=color)
+        
+        ax3.set_xlabel('Event Type')
+        ax3.set_ylabel('Count')
+        ax3.set_title('Event Type Distribution')
+        ax3.set_xticks(x)
+        ax3.set_xticklabels(unique_types)
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
+        
+        # 4. Error analysis
+        ax4 = axes[1, 1]
+        time_errors = pred_times - true_times
+        type_errors = (pred_types != true_types).astype(int)
+        
+        ax4.hist(time_errors, bins=50, alpha=0.7, color=color, density=True)
+        ax4.axvline(x=0, color='red', linestyle='--', label='Perfect Prediction')
+        ax4.set_xlabel('Prediction Error (Pred - True)')
+        ax4.set_ylabel('Density')
+        ax4.set_title(f'Time Prediction Errors\nType Error Rate: {np.mean(type_errors):.3f}')
+        ax4.legend()
+        ax4.grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(results_dir, f'{model_name}_detailed_distributions_{dataset_name}.png'), 
+                    dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(results_dir, f'{model_name}_detailed_distributions_{dataset_name}.svg'), 
+                    format='svg')
+        plt.close()
+    
+    print(f"Individual model distribution plots saved to {results_dir}")
 def main():
     """Enhanced main function with FULL test data evaluation"""
     
     # CHANGE: Configuration for full test data evaluation
-    dataset_name = 'stackoverflow'  # Change as needed
+    dataset_name = 'taxi'  # Change as needed
     config = {
         'data_dir': '../data',
         'dataset_name': dataset_name,
@@ -1956,7 +2299,7 @@ def main():
         
         # CHANGE: Full test data evaluation settings
         'evaluate_multistep': True,
-        'k_values': [1],  # Reduced for computational feasibility on full data
+        'k_values': [1, 2, 3],  # Reduced for computational feasibility on full data
         'use_full_test_data': True,  # New flag
     }
     
