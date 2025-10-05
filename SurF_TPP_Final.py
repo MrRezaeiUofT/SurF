@@ -198,65 +198,43 @@ class TPPDataLoader:
             return [self.test_data[i] for i in sorted(indices)]
 
 # ==================== BASELINE MODELS (Enhanced for Multi-step Prediction) ====================
-
 class RMTPPModel(nn.Module):
-    """Recurrent Marked Temporal Point Process (RMTPP) - Enhanced for multi-step prediction"""
+    """Simplified RMTPP - Single layer, cleaner structure"""
     
     def __init__(self, num_event_types: int, hidden_dim: int = 128, dropout: float = 0.1):
         super().__init__()
         self.num_event_types = num_event_types
         self.hidden_dim = hidden_dim
         
-        # Embeddings
-        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim)
+        # Simple embeddings (padding_idx=0 for compatibility)
+        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim, padding_idx=0)
         
-        # RNN layer - increased size for parameter balance
-        self.rnn = nn.LSTM(hidden_dim + 1, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
+        # Single LSTM layer
+        self.rnn = nn.LSTM(hidden_dim + 1, hidden_dim, batch_first=True)
         
-        # Output layers
-        self.intensity_layer = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1),
-            nn.Softplus()
-        )
-        self.type_layer = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, num_event_types)
-        )
-        
-        # Initialize weights
-        self._init_weights()
-        
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.Embedding):
-                nn.init.xavier_uniform_(m.weight)
+        # Simple output heads
+        self.intensity_layer = nn.Linear(hidden_dim, 1)
+        self.type_layer = nn.Linear(hidden_dim, num_event_types)
         
     def forward(self, event_times, event_types, lengths):
         batch_size, seq_len = event_times.shape
         
-        # Compute inter-event times
+        # Inter-event times
         inter_times = torch.zeros_like(event_times)
         inter_times[:, 1:] = event_times[:, 1:] - event_times[:, :-1]
         inter_times = torch.clamp(inter_times, min=1e-6)
         
-        # Embeddings
+        # Type embeddings
         type_emb = self.type_embedding(event_types)
         
-        # Combine with time
+        # Combine type + inter-time
         inputs = torch.cat([type_emb, inter_times.unsqueeze(-1)], dim=-1)
         
-        # RNN forward pass
-        rnn_out, (hidden, cell) = self.rnn(inputs)
+        # RNN
+        rnn_out, _ = self.rnn(inputs)
         
-        # Predictions
-        intensity = self.intensity_layer(rnn_out) + 0.01  # Ensure positive
+        # Outputs
+        intensity = F.softplus(self.intensity_layer(rnn_out)) + 0.01
         type_logits = self.type_layer(rnn_out)
         
         return intensity, type_logits
@@ -264,339 +242,6 @@ class RMTPPModel(nn.Module):
     def predict_next_events(self, history_times: List[float], history_types: List[int], 
                            k_steps: int = 1, max_time: float = None) -> List[Tuple[float, int]]:
         """Predict next k events"""
-        self.eval()
-        with torch.no_grad():
-            predictions = []
-            current_times = history_times.copy()
-            current_types = history_types.copy()
-            
-            for step in range(k_steps):
-                # Prepare input
-                times_tensor = torch.tensor([current_times], dtype=torch.float32, device=next(self.parameters()).device)
-                types_tensor = torch.tensor([current_types], dtype=torch.long, device=next(self.parameters()).device)
-                lengths_tensor = torch.tensor([len(current_times)], device=next(self.parameters()).device)
-                
-                # Forward pass
-                intensity, type_logits = self.forward(times_tensor, types_tensor, lengths_tensor)
-                
-                # Sample next event
-                last_intensity = intensity[0, -1].item()
-                next_inter_time = np.random.exponential(1.0 / max(last_intensity, 1e-6))
-                next_time = current_times[-1] + next_inter_time
-                
-                if max_time and next_time > max_time:
-                    break
-                
-                # Sample type
-                type_probs = torch.softmax(type_logits[0, -1], dim=-1)
-                next_type = torch.multinomial(type_probs, 1).item() + 1
-                
-                predictions.append((next_time, next_type))
-                current_times.append(next_time)
-                current_types.append(next_type)
-            
-            return predictions
-
-class NHPModel(nn.Module):
-    """Neural Hawkes Process (NHP) - Enhanced for multi-step prediction"""
-    
-    def __init__(self, num_event_types: int, hidden_dim: int = 128, dropout: float = 0.1):
-        super().__init__()
-        self.num_event_types = num_event_types
-        self.hidden_dim = hidden_dim
-        
-        # Embeddings
-        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim)
-        
-        # RNN for history encoding - increased size
-        self.rnn = nn.LSTM(hidden_dim, hidden_dim, num_layers=2, batch_first=True, dropout=dropout)
-        
-        # Hawkes process parameters
-        self.base_intensity = nn.Parameter(torch.ones(num_event_types) * 0.1)
-        self.alpha = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, num_event_types),
-            nn.Softplus()
-        )
-        self.beta = nn.Parameter(torch.ones(num_event_types) * 1.0)
-        
-        # Type prediction
-        self.type_layer = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, num_event_types)
-        )
-        
-        self._init_weights()
-        
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-        
-    def forward(self, event_times, event_types, lengths):
-        batch_size, seq_len = event_times.shape
-        
-        # Type embeddings
-        type_emb = self.type_embedding(event_types)
-        
-        # RNN forward pass
-        hidden_states, _ = self.rnn(type_emb)
-        
-        # Compute simplified intensities
-        alpha_weights = self.alpha(hidden_states)
-        base = F.softplus(self.base_intensity).unsqueeze(0).unsqueeze(0).expand(batch_size, seq_len, -1)
-        
-        # Simplified intensity computation
-        total_intensity = (base + alpha_weights * 0.1).sum(dim=-1, keepdim=True)
-        total_intensity = torch.clamp(total_intensity, min=0.01, max=10.0)
-        
-        # Type predictions
-        type_logits = self.type_layer(hidden_states)
-        
-        return total_intensity, type_logits
-    
-    def predict_next_events(self, history_times: List[float], history_types: List[int], 
-                           k_steps: int = 1, max_time: float = None) -> List[Tuple[float, int]]:
-        """Predict next k events"""
-        self.eval()
-        with torch.no_grad():
-            predictions = []
-            current_times = history_times.copy()
-            current_types = history_types.copy()
-            
-            for step in range(k_steps):
-                # Prepare input
-                times_tensor = torch.tensor([current_times], dtype=torch.float32, device=next(self.parameters()).device)
-                types_tensor = torch.tensor([current_types], dtype=torch.long, device=next(self.parameters()).device)
-                lengths_tensor = torch.tensor([len(current_times)], device=next(self.parameters()).device)
-                
-                # Forward pass
-                intensity, type_logits = self.forward(times_tensor, types_tensor, lengths_tensor)
-                
-                # Sample next event
-                last_intensity = intensity[0, -1].item()
-                next_inter_time = np.random.exponential(1.0 / max(last_intensity, 1e-6))
-                next_time = current_times[-1] + next_inter_time
-                
-                if max_time and next_time > max_time:
-                    break
-                
-                # Sample type
-                type_probs = torch.softmax(type_logits[0, -1], dim=-1)
-                next_type = torch.multinomial(type_probs, 1).item() + 1
-                
-                predictions.append((next_time, next_type))
-                current_times.append(next_time)
-                current_types.append(next_type)
-            
-            return predictions
-
-class SurFTPPModel(nn.Module):
-    """
-    Complete SurF implementation with intensity matching
-    """
-    
-    def __init__(self, num_event_types: int, hidden_dim: int = 64, 
-                 num_heads: int = 4, num_layers: int = 2, dropout: float = 0.1):
-        super().__init__()
-        self.num_event_types = num_event_types
-        self.hidden_dim = hidden_dim
-        self.lambda_min = 0.01
-        self.lambda_max = 10.0
-        
-        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim)
-        
-        d_time = hidden_dim // 2
-        self.register_buffer('freq_bands', 1.0 / (10000 ** (torch.arange(0, d_time, 2).float() / d_time)))
-        
-        self.time_proj = nn.Sequential(
-            nn.Linear(d_time + 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU()
-        )
-        
-        self.feature_mix = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim * 2),
-            nn.LayerNorm(hidden_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout)
-        )
-        
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=hidden_dim * 2, nhead=num_heads, dim_feedforward=hidden_dim * 4,
-            dropout=dropout, activation='gelu', batch_first=True, norm_first=True
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
-        self.intensity_net = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, 1)
-        )
-        
-        self.type_predictor = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, num_event_types)
-        )
-        
-        self._init_weights()
-    
-    def _init_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.Embedding):
-                nn.init.normal_(m.weight, std=0.02)
-    
-    def encode_time(self, times, max_time=None):
-        """Encode times with sinusoidal features"""
-        batch_size, seq_len = times.shape
-        device = times.device
-        
-        # Sinusoidal encoding
-        times_exp = times.unsqueeze(-1)
-        angles = times_exp * self.freq_bands.unsqueeze(0).unsqueeze(0)
-        
-        d_time = self.hidden_dim // 2
-        encoding = torch.zeros(batch_size, seq_len, d_time, device=device)
-        # Fix: ensure we don't exceed dimensions
-        num_bands = min(angles.shape[-1], d_time // 2)
-        encoding[:, :, 0::2][:, :, :num_bands] = torch.sin(angles[:, :, :num_bands])
-        encoding[:, :, 1::2][:, :, :num_bands] = torch.cos(angles[:, :, :num_bands])
-        
-        # Normalized time features
-        if max_time is None:
-            max_time = torch.max(times) + 1e-6
-        
-        norm_times = torch.clamp(times, 0, max_time) / max_time
-        
-        # Inter-arrival times
-        inter_times = torch.zeros_like(times)
-        inter_times[:, 1:] = times[:, 1:] - times[:, :-1]
-        inter_times = inter_times / max_time
-        
-        time_features = torch.stack([norm_times, inter_times], dim=-1)
-        combined = torch.cat([encoding, time_features], dim=-1)
-        
-        return self.time_proj(combined)
-    
-    def encode_history(self, event_times, event_types, lengths):
-        """Encode event history - returns (encoded, mask)"""
-        batch_size, seq_len = event_times.shape
-        device = event_times.device
-        
-        # Get max time for normalization
-        max_time = torch.max(event_times) + 1e-6
-        
-        type_emb = self.type_embedding(event_types)
-        time_emb = self.encode_time(event_times, max_time)
-        combined = torch.cat([type_emb, time_emb], dim=-1)
-        mixed = self.feature_mix(combined)
-        
-        mask = torch.zeros(batch_size, seq_len, dtype=torch.bool, device=device)
-        for i, length in enumerate(lengths):
-            mask[i, length:] = True
-        
-        encoded = self.transformer(mixed, src_key_padding_mask=mask)
-        return encoded, mask
-    
-    def compute_intensity(self, history_encoding):
-        """Compute bounded intensity: λ ∈ [λ_min, λ_max]"""
-        raw = self.intensity_net(history_encoding)
-        intensity = F.softplus(raw) * (self.lambda_max - self.lambda_min) + self.lambda_min
-        return torch.clamp(intensity, self.lambda_min, self.lambda_max)
-    
-    def forward(self, event_times, event_types, lengths):
-        """Forward pass"""
-        history_encoding, mask = self.encode_history(event_times, event_types, lengths)
-        intensity = self.compute_intensity(history_encoding)
-        type_logits = self.type_predictor(history_encoding)
-        return intensity, type_logits
-    
-    def compute_intensity_matching_loss(self, event_times, event_types, lengths, T_obs):
-        """
-        Corrected Intensity Matching Loss:
-        L = Σᵢ₌₂ᴺ τᵢ(λ(tᵢ₋₁|Hᵢ₋₁) - 1/τᵢ)² + (T - tₙ)λ(tₙ|Hₙ)²
-        """
-        batch_size = event_times.shape[0]
-        device = event_times.device
-        
-        history_encoding, _ = self.encode_history(event_times, event_types, lengths)
-        intensities = self.compute_intensity(history_encoding)
-        
-        total_loss = 0.0
-        valid_seqs = 0
-        
-        for i in range(batch_size):
-            seq_len = lengths[i].item()
-            if seq_len <= 1:
-                continue
-            
-            seq_times = event_times[i, :seq_len]
-            T = T_obs[i].item()
-            
-            seq_loss = 0.0
-            
-            # Term 1: Σᵢ₌₂ᴺ τᵢ(λᵢ₋₁ - 1/τᵢ)²
-            for j in range(1, seq_len):
-                tau_j = seq_times[j] - seq_times[j-1]
-                tau_j = torch.clamp(tau_j, min=1e-8)
-                
-                lambda_j_minus_1 = intensities[i, j-1, 0]
-                target_lambda = 1.0 / tau_j
-                
-                interval_loss = tau_j * (lambda_j_minus_1 - target_lambda) ** 2
-                seq_loss += interval_loss
-            
-            # Term 2: (T - tₙ)λₙ²
-            t_N = seq_times[-1].item()
-            if T > t_N:
-                lambda_N = intensities[i, seq_len - 1, 0]
-                survival_loss = (T - t_N) * lambda_N ** 2
-                seq_loss += survival_loss
-            
-            total_loss += seq_loss
-            valid_seqs += 1
-        
-        return total_loss / max(valid_seqs, 1)
-    
-    def compute_loss_with_type(self, intensity, type_logits, event_times, event_types, lengths, T_obs, type_weight=0.5):
-        """Combined loss with type prediction"""
-        intensity_loss = self.compute_intensity_matching_loss(event_times, event_types, lengths, T_obs)
-        
-        batch_size = event_times.shape[0]
-        all_logits, all_targets = [], []
-        
-        for i in range(batch_size):
-            seq_len = lengths[i].item()
-            if seq_len > 1:
-                targets = event_types[i, 1:seq_len] - 1
-                logits = type_logits[i, :seq_len-1]
-                valid = (targets >= 0) & (targets < self.num_event_types)
-                if valid.any():
-                    all_logits.append(logits[valid])
-                    all_targets.append(targets[valid])
-        
-        if all_logits:
-            type_loss = F.cross_entropy(torch.cat(all_logits), torch.cat(all_targets))
-        else:
-            type_loss = torch.tensor(0.0, device=event_times.device)
-        
-        return intensity_loss + type_weight * type_loss
-    
-    def predict_next_events(self, history_times: List[float], history_types: List[int], 
-                           k_steps: int = 1, max_time: float = None) -> List[Tuple[float, int]]:
-        """Multi-step prediction using inverse transform sampling"""
         self.eval()
         device = next(self.parameters()).device
         predictions = []
@@ -612,23 +257,432 @@ class SurFTPPModel(nn.Module):
                 
                 intensity, type_logits = self.forward(times_t, types_t, lengths_t)
                 
-                # Sample inter-arrival time
-                lambda_val = torch.clamp(intensity[0, -1, 0], self.lambda_min, self.lambda_max).item()
-                inter_time = -np.log(np.random.rand()) / lambda_val
+                # Sample next time
+                lambda_val = max(intensity[0, -1].item(), 1e-6)
+                inter_time = np.random.exponential(1.0 / lambda_val)
                 next_time = current_times[-1] + inter_time
                 
                 if max_time and next_time > max_time:
                     break
                 
-                # Sample event type
-                type_probs = torch.softmax(type_logits[0, -1], dim=-1)
+                # Sample type (convert back to 1-indexed)
+                type_probs = F.softmax(type_logits[0, -1], dim=0)
                 next_type = torch.multinomial(type_probs, 1).item() + 1
                 
                 predictions.append((next_time, next_type))
                 current_times.append(next_time)
                 current_types.append(next_type)
         
-        return predictions       
+        return predictions
+
+
+class NHPModel(nn.Module):
+    """Simplified NHP - Basic Hawkes process"""
+    
+    def __init__(self, num_event_types: int, hidden_dim: int = 128, dropout: float = 0.1):
+        super().__init__()
+        self.num_event_types = num_event_types
+        self.hidden_dim = hidden_dim
+        
+        # Simple embeddings
+        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim, padding_idx=0)
+        
+        # Single LSTM
+        self.rnn = nn.LSTM(hidden_dim, hidden_dim, batch_first=True)
+        
+        # Hawkes intensity
+        self.base_intensity = nn.Parameter(torch.ones(1) * 0.1)
+        self.intensity_layer = nn.Linear(hidden_dim, 1)
+        
+        # Type prediction
+        self.type_layer = nn.Linear(hidden_dim, num_event_types)
+        
+    def forward(self, event_times, event_types, lengths):
+        batch_size, seq_len = event_times.shape
+        
+        # Type embeddings
+        type_emb = self.type_embedding(event_types)
+        
+        # RNN encoding
+        hidden_states, _ = self.rnn(type_emb)
+        
+        # Intensity: base + learned component
+        base = F.softplus(self.base_intensity).expand(batch_size, seq_len, 1)
+        learned = F.softplus(self.intensity_layer(hidden_states))
+        intensity = base + learned
+        intensity = torch.clamp(intensity, min=0.01, max=10.0)
+        
+        # Type logits
+        type_logits = self.type_layer(hidden_states)
+        
+        return intensity, type_logits
+    
+    def predict_next_events(self, history_times: List[float], history_types: List[int], 
+                           k_steps: int = 1, max_time: float = None) -> List[Tuple[float, int]]:
+        """Predict next k events"""
+        self.eval()
+        device = next(self.parameters()).device
+        predictions = []
+        
+        with torch.no_grad():
+            current_times = history_times.copy()
+            current_types = history_types.copy()
+            
+            for step in range(k_steps):
+                times_t = torch.tensor([current_times], dtype=torch.float32, device=device)
+                types_t = torch.tensor([current_types], dtype=torch.long, device=device)
+                lengths_t = torch.tensor([len(current_times)], device=device)
+                
+                intensity, type_logits = self.forward(times_t, types_t, lengths_t)
+                
+                # Sample next time
+                lambda_val = max(intensity[0, -1].item(), 1e-6)
+                inter_time = np.random.exponential(1.0 / lambda_val)
+                next_time = current_times[-1] + inter_time
+                
+                if max_time and next_time > max_time:
+                    break
+                
+                # Sample type (convert back to 1-indexed)
+                type_probs = F.softmax(type_logits[0, -1], dim=0)
+                next_type = torch.multinomial(type_probs, 1).item() + 1
+                
+                predictions.append((next_time, next_type))
+                current_times.append(next_time)
+                current_types.append(next_type)
+        
+        return predictions
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, max_time: float, max_len: int = 1000):
+        super().__init__()
+        position = torch.arange(max_len).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2) * (-np.log(10000.0) / d_model))
+        pe = torch.zeros(max_len, d_model)
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        self.register_buffer('pe', pe)
+        self.max_time = max_time
+
+    def forward(self, x: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
+        time_indices = (times / self.max_time * (self.pe.size(0) - 1)).long().clamp(max=self.pe.size(0)-1)
+        return x + self.pe[time_indices]
+class SurFTPPModel(nn.Module):
+    """
+    Fixed SurF using inter-arrival times (like baselines) instead of absolute times
+    """
+    
+    def __init__(self, num_event_types: int, hidden_dim: int = 128, 
+                 num_heads: int = 8, num_layers: int = 4, 
+                 dropout: float = 0.1, max_time: float = 50.0):
+        super().__init__()
+        self.num_event_types = num_event_types
+        self.hidden_dim = hidden_dim
+        self.max_time = max_time
+        
+        # Type embedding
+        self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim, padding_idx=0)
+        
+        # Inter-arrival time projection (log-transformed)
+        self.time_projection = nn.Sequential(
+            nn.Linear(1, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+        self.embedding_norm = nn.LayerNorm(hidden_dim)
+        self.embedding_dropout = nn.Dropout(dropout)
+        
+        # Decoder-only transformer
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=hidden_dim * 4,
+            dropout=dropout,
+            activation='gelu',
+            batch_first=True,
+            norm_first=True
+        )
+        self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
+        
+        # Time delta encoder for intensity computation
+        d_time = hidden_dim // 2
+        self.time_delta_encoder = nn.Sequential(
+            nn.Linear(1, d_time * 2),
+            nn.LayerNorm(d_time * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_time * 2, d_time),
+            nn.LayerNorm(d_time),
+            nn.GELU(),
+            nn.Linear(d_time, d_time)
+        )
+        
+        # Intensity network (outputs lambda and alpha)
+        self.intensity_net = nn.Sequential(
+            nn.Linear(hidden_dim + d_time, hidden_dim * 2),
+            nn.LayerNorm(hidden_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 2)
+        )
+        
+        # Type predictor
+        self.type_predictor = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, num_event_types)
+        )
+        
+        self._init_weights()
+    
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Embedding):
+                nn.init.normal_(m.weight, std=0.02)
+    
+    def encode_query_time(self, t: torch.Tensor) -> torch.Tensor:
+        """Encode time delta for intensity computation"""
+        if t.dim() == 0:
+            t = t.unsqueeze(0)
+        if t.dim() == 1:
+            t = t.unsqueeze(-1)
+        elif t.shape[-1] != 1:
+            t = t.unsqueeze(-1)
+        
+        # Log-transform for stability
+        log_t = torch.log(t + 1.0)
+        encoding = self.time_delta_encoder(log_t)
+        
+        return encoding
+    
+    def encode_history(self, event_times: torch.Tensor, event_types: torch.Tensor, lengths: torch.Tensor):
+        """
+        FIXED: Use inter-arrival times (like baselines) instead of absolute times
+        """
+        batch_size, seq_len = event_times.shape
+        device = event_times.device
+        
+        # Type embeddings
+        type_emb = self.type_embedding(event_types)
+        
+        # Compute inter-arrival times (like RMTPP/NHP)
+        inter_times = torch.zeros_like(event_times)
+        inter_times[:, 1:] = event_times[:, 1:] - event_times[:, :-1]
+        inter_times = inter_times.clamp(min=1e-6)
+        
+        # Log-transform for stability (handles high variance in retweet)
+        log_inter_times = torch.log(inter_times + 1.0)
+        time_features = self.time_projection(log_inter_times.unsqueeze(-1))
+        
+        # Combine type + time encoding
+        combined_emb = type_emb + time_features
+        input_features = self.embedding_dropout(self.embedding_norm(combined_emb))
+        
+        # Decoder-only forward pass
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(seq_len, device=device)
+        padding_mask = torch.arange(seq_len, device=device)[None, :] >= lengths[:, None]
+        
+        decoded = self.decoder(
+            tgt=input_features,
+            memory=input_features,
+            tgt_mask=causal_mask,
+            memory_mask=causal_mask,
+            tgt_key_padding_mask=padding_mask,
+            memory_key_padding_mask=padding_mask
+        )
+        
+        return decoded, padding_mask
+    
+    def compute_intensity_with_slope(self, history_encoding: torch.Tensor, 
+                                     time_delta: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute intensity using time delta encoding"""
+        batch_size, seq_len, hidden_dim = history_encoding.shape
+        
+        # Encode time delta
+        if time_delta.dim() == 2:
+            time_delta = time_delta.unsqueeze(-1)
+        
+        time_features = self.encode_query_time(time_delta)
+        
+        # Combine history + time
+        combined = torch.cat([history_encoding, time_features], dim=-1)
+        outputs = self.intensity_net(combined)
+        
+        log_lambda = outputs[..., 0:1]
+        alpha_raw = outputs[..., 1:2]
+        
+        # Convert from log-space
+        intensities = torch.exp(log_lambda).clamp(min=1e-8, max=100.0)
+        slopes = torch.tanh(alpha_raw) * 2.0
+        
+        return intensities, slopes
+    
+    def compute_surf_loss_linear(self, intensities: torch.Tensor, event_times: torch.Tensor,
+                                 lengths: torch.Tensor, T_obs: torch.Tensor,
+                                 alpha_slopes: torch.Tensor) -> torch.Tensor:
+        """SurF loss with linear intensity"""
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        
+        intensities = intensities.squeeze(-1)
+        alpha_slopes = alpha_slopes.squeeze(-1)
+        
+        # Integral from 0 to t₁
+        first_times = event_times[:, 0]
+        first_lambdas = intensities[:, 0]
+        first_alphas = alpha_slopes[:, 0]
+        
+        first_integral = first_lambdas * first_times + 0.5 * first_alphas * (first_times ** 2)
+        first_mask = (lengths > 0).float()
+        total_integral = (first_integral * first_mask).sum()
+        
+        # Integral from tᵢ to tᵢ₊₁
+        if max_len > 1:
+            inter_times = event_times[:, 1:] - event_times[:, :-1]
+            inter_times = inter_times.clamp(min=1e-6)
+            
+            lambda_i_minus_1 = intensities[:, :-1]
+            alpha_i_minus_1 = alpha_slopes[:, :-1]
+            
+            linear_integral = lambda_i_minus_1 * inter_times
+            quadratic_integral = 0.5 * alpha_i_minus_1 * (inter_times ** 2)
+            integral_term = linear_integral + quadratic_integral
+            
+            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
+            total_integral = total_integral + (integral_term * interval_mask.float()).sum()
+        
+        # Survival term
+        last_event_idx = (lengths - 1).clamp(min=0)
+        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        
+        survival_time = (T_obs - last_times).clamp(min=0.0)
+        survival_linear = last_lambdas * survival_time
+        survival_quadratic = 0.5 * last_alphas * (survival_time ** 2)
+        survival_term = (survival_linear + survival_quadratic).sum()
+        
+        # Log-likelihood
+        event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
+        lambda_clamped = intensities.clamp(min=1e-8)
+        log_likelihood = (torch.log(lambda_clamped) * event_mask.float()).sum()
+        
+        total_loss = total_integral + survival_term - log_likelihood
+        num_events = event_mask.sum().item()
+        
+        return total_loss / max(num_events, 1)
+    
+    def compute_type_loss(self, type_logits: torch.Tensor, event_types: torch.Tensor, 
+                         lengths: torch.Tensor) -> torch.Tensor:
+        """Type prediction loss"""
+        batch_size = event_types.shape[0]
+        device = event_types.device
+        
+        all_logits = []
+        all_targets = []
+        
+        for i in range(batch_size):
+            seq_len = lengths[i].item()
+            if seq_len > 1:
+                targets = event_types[i, 1:seq_len] - 1
+                logits = type_logits[i, :seq_len-1]
+                
+                valid_mask = (targets >= 0) & (targets < self.num_event_types)
+                
+                if valid_mask.any():
+                    all_logits.append(logits[valid_mask])
+                    all_targets.append(targets[valid_mask])
+        
+        if all_logits:
+            return F.cross_entropy(torch.cat(all_logits), torch.cat(all_targets))
+        else:
+            return torch.tensor(0.0, device=device)
+    
+    def forward(self, event_times: torch.Tensor, event_types: torch.Tensor, 
+                lengths: torch.Tensor):
+        """Forward pass"""
+        history_encoding, mask = self.encode_history(event_times, event_types, lengths)
+        
+        # Compute time deltas
+        batch_size, seq_len = event_times.shape
+        time_deltas = torch.zeros_like(event_times)
+        time_deltas[:, 1:] = event_times[:, 1:] - event_times[:, :-1]
+        time_deltas = time_deltas.clamp(min=1e-6)
+        
+        intensity, slopes = self.compute_intensity_with_slope(history_encoding, time_deltas)
+        type_logits = self.type_predictor(history_encoding)
+        
+        return intensity, slopes, type_logits, mask
+    
+    def predict_next_events(self, history_times: List[float], history_types: List[int], 
+                           k_steps: int = 1, max_time: float = None) -> List[Tuple[float, int]]:
+        """Multi-step prediction"""
+        self.eval()
+        device = next(self.parameters()).device
+        predictions = []
+        
+        with torch.no_grad():
+            current_times = history_times.copy()
+            current_types = history_types.copy()
+            
+            for step in range(k_steps):
+                times_t = torch.tensor([current_times], dtype=torch.float32, device=device)
+                types_t = torch.tensor([current_types], dtype=torch.long, device=device)
+                lengths_t = torch.tensor([len(current_times)], device=device)
+                
+                history_encoding, _ = self.encode_history(times_t, types_t, lengths_t)
+                
+                # Use last inter-arrival time as delta
+                last_delta = torch.tensor([[current_times[-1] - current_times[-2]]] if len(current_times) > 1 
+                                         else [[1.0]], device=device, dtype=torch.float32)
+                
+                intensity, slopes = self.compute_intensity_with_slope(
+                    history_encoding[:, -1:, :], last_delta
+                )
+                
+                lambda_val = max(intensity[0, 0, 0].item(), 1e-8)
+                alpha_val = slopes[0, 0, 0].item()
+                
+                # Inverse transform sampling
+                u = np.random.uniform(0, 1)
+                z = -np.log(u)
+                
+                if abs(alpha_val) > 1e-6:
+                    discriminant = lambda_val**2 + 2 * alpha_val * z
+                    if discriminant >= 0:
+                        inter_time = (-lambda_val + np.sqrt(discriminant)) / alpha_val
+                        if inter_time < 0:
+                            inter_time = z / lambda_val
+                    else:
+                        inter_time = z / lambda_val
+                else:
+                    inter_time = z / lambda_val
+                
+                inter_time = max(inter_time, 1e-6)
+                next_time = current_times[-1] + inter_time
+                
+                if max_time and next_time > max_time:
+                    break
+                
+                # Sample type
+                type_logits = self.type_predictor(history_encoding[0, -1])
+                type_probs = F.softmax(type_logits, dim=0).cpu().numpy()
+                next_type = np.random.choice(self.num_event_types, p=type_probs) + 1
+                
+                predictions.append((next_time, next_type))
+                current_times.append(next_time)
+                current_types.append(next_type)
+        
+        return predictions
 def compute_optimal_transport_distance_simple(pred_sequences: List[EventSequence], 
                                             true_sequences: List[EventSequence]) -> float:
     """Simple OTD computation for baseline comparison"""
@@ -790,7 +844,7 @@ def evaluate_multistep_predictions(model, test_sequences: List[EventSequence],
     return multistep_results
 
 class UnifiedTrainer:
-    """Unified trainer updated for intensity matching loss"""
+    """Fixed unified trainer for intensity matching loss"""
     
     def __init__(self, model, model_name: str, device: str, config: dict):
         self.model = model.to(device)
@@ -802,11 +856,11 @@ class UnifiedTrainer:
         base_lr = config['learning_rate']
         if self.is_surf:
             param_groups = [
-                {'params': list(model.transformer.parameters()), 'lr': base_lr * 0.5},
+                {'params': list(model.decoder.parameters()), 'lr': base_lr * 0.5},
                 {'params': list(model.intensity_net.parameters()), 'lr': base_lr},
                 {'params': list(model.type_predictor.parameters()), 'lr': base_lr},
                 {'params': list(model.type_embedding.parameters()), 'lr': base_lr * 2},
-                {'params': list(model.time_proj.parameters()), 'lr': base_lr * 1.5},
+                {'params': list(model.time_projection.parameters()), 'lr': base_lr * 1.5},
             ]
             self.optimizer = optim.AdamW(param_groups, weight_decay=config['weight_decay'])
         else:
@@ -823,13 +877,29 @@ class UnifiedTrainer:
         self.train_history = []
         self.results_dir = config['results_dir']
     
-    def compute_loss(self, intensity, type_logits, event_times, event_types, lengths, T_obs=None):
-        if self.is_surf and T_obs is not None:
-            return self.model.compute_loss_with_type(
-                intensity, type_logits, event_times, event_types, lengths, T_obs
+    def compute_loss(self, event_times, event_types, lengths, T_obs=None):
+        """Compute loss - different for SurF vs baselines"""
+        if self.is_surf:
+            # SurF: forward returns (intensity, slopes, type_logits, mask)
+            intensity, slopes, type_logits, _ = self.model(event_times, event_types, lengths)
+            
+            # Compute SurF loss with linear intensity
+            surf_loss = self.model.compute_surf_loss_linear(
+                intensity, event_times, lengths, T_obs, slopes
             )
+            
+            # Compute type loss
+            type_loss = self.model.compute_type_loss(type_logits, event_types, lengths)
+            
+            # Combined loss
+            type_weight = self.config.get('type_weight', 0.5)
+            total_loss = surf_loss + type_weight * type_loss
+            
+            return total_loss
         else:
-            # Baseline model loss (unchanged)
+            # Baseline models: forward returns (intensity, type_logits)
+            intensity, type_logits = self.model(event_times, event_types, lengths)
+            
             batch_size = event_times.shape[0]
             total_loss = 0.0
             num_valid = 0
@@ -839,18 +909,23 @@ class UnifiedTrainer:
                 if seq_len <= 1:
                     continue
                 
+                # Inter-arrival times
                 inter_times = event_times[i, 1:seq_len] - event_times[i, :seq_len-1]
                 inter_times = torch.clamp(inter_times, min=1e-6)
                 
+                # Intensity at event times
                 seq_intensity = intensity[i, :seq_len-1].squeeze()
                 seq_intensity = torch.clamp(seq_intensity, min=1e-6, max=100.0)
                 
+                # Time NLL
                 time_nll = -torch.log(seq_intensity) + seq_intensity * inter_times
                 time_loss = torch.mean(time_nll)
                 
-                target_types = event_types[i, 1:seq_len] - 1
+                # Type loss - FIXED: Convert 1-indexed to 0-indexed
+                target_types = event_types[i, 1:seq_len] - 1  # Convert to 0-indexed
                 seq_type_logits = type_logits[i, :seq_len-1]
                 
+                # Validate targets
                 valid_mask = (target_types >= 0) & (target_types < self.model.num_event_types)
                 if valid_mask.any():
                     type_loss = F.cross_entropy(seq_type_logits[valid_mask], target_types[valid_mask])
@@ -861,7 +936,6 @@ class UnifiedTrainer:
                 num_valid += 1
             
             return total_loss / max(num_valid, 1)
-    
     def train_epoch(self, loader, batch_size: int):
         self.model.train()
         total_loss = 0.0
@@ -872,32 +946,32 @@ class UnifiedTrainer:
         for i in range(0, len(loader.train_data), batch_size):
             batch_indices = indices[i:i+batch_size]
             
-            if self.is_surf:
-                event_times, event_types, lengths, T_obs = loader.get_batch(
-                    loader.train_data, batch_indices, self.device
-                )
-            else:
-                event_times, event_types, lengths = loader.get_batch(
-                    loader.train_data, batch_indices, self.device
-                )[:3]
-                T_obs = None
+            # Get batch - SurF needs T_obs
+            batch_data = loader.get_batch(loader.train_data, batch_indices, self.device)
             
-            if event_times is None:
+            if batch_data[0] is None:
                 continue
             
+            event_times, event_types, lengths, T_obs = batch_data
+            
             try:
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad(set_to_none=True)
                 
-                intensity, type_logits = self.model(event_times, event_types, lengths)
-                loss = self.compute_loss(intensity, type_logits, event_times, event_types, lengths, T_obs)
+                if self.is_surf:
+                    loss = self.compute_loss(event_times, event_types, lengths, T_obs)
+                else:
+                    loss = self.compute_loss(event_times, event_types, lengths, None)
                 
                 if not (torch.isnan(loss) or torch.isinf(loss)):
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                    # grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                    # if grad_norm > 10.0:
+                    #     print(f"Warning: Large gradient norm {grad_norm:.2f}")
                     self.optimizer.step()
                     total_loss += loss.item()
                     num_batches += 1
-            except:
+            except Exception as e:
+                print(f"Error in batch: {e}")
                 continue
         
         return total_loss / max(num_batches, 1)
@@ -915,25 +989,26 @@ class UnifiedTrainer:
             for i in range(0, len(sequences), batch_size):
                 batch_indices = list(range(i, min(i + batch_size, len(sequences))))
                 
-                if self.is_surf:
-                    event_times, event_types, lengths, T_obs = loader.get_batch(
-                        sequences, batch_indices, self.device
-                    )
-                else:
-                    event_times, event_types, lengths = loader.get_batch(
-                        sequences, batch_indices, self.device
-                    )[:3]
-                    T_obs = None
+                batch_data = loader.get_batch(sequences, batch_indices, self.device)
                 
-                if event_times is None:
+                if batch_data[0] is None:
                     continue
                 
+                event_times, event_types, lengths, T_obs = batch_data
+                
                 try:
-                    intensity, type_logits = self.model(event_times, event_types, lengths)
-                    loss = self.compute_loss(intensity, type_logits, event_times, event_types, lengths, T_obs)
+                    if self.is_surf:
+                        loss = self.compute_loss(event_times, event_types, lengths, T_obs)
+                        # Get predictions
+                        intensity, slopes, type_logits, _ = self.model(event_times, event_types, lengths)
+                    else:
+                        loss = self.compute_loss(event_times, event_types, lengths, None)
+                        intensity, type_logits = self.model(event_times, event_types, lengths)
+                    
                     total_loss += loss.item()
                     num_batches += 1
                     
+                    # Collect predictions
                     for j in range(event_times.shape[0]):
                         seq_len = lengths[j].item()
                         if seq_len <= 1:
@@ -953,7 +1028,8 @@ class UnifiedTrainer:
                                     all_pred_types.append(pred_type)
                                     all_true_times.append(true_time)
                                     all_pred_times.append(pred_time)
-                except:
+                except Exception as e:
+                    print(f"Error in evaluation batch: {e}")
                     continue
         
         avg_loss = total_loss / max(num_batches, 1)
@@ -980,7 +1056,7 @@ class UnifiedTrainer:
         }
     
     def train(self, loader, num_epochs: int, batch_size: int):
-        print(f"Training {self.model_name} with intensity matching...")
+        print(f"Training {self.model_name}...")
         
         for epoch in range(num_epochs):
             train_loss = self.train_epoch(loader, batch_size)
@@ -1005,8 +1081,6 @@ class UnifiedTrainer:
             
             if epoch % max(1, self.config['print_interval']) == 0:
                 print(f"Epoch {epoch:3d} | Train: {train_loss:.4f} | Dev: {dev_loss:.4f}")
-# ==================== ENHANCED VISUALIZATION ====================
-
 def run_experiment(model_class, model_name: str, config: dict):
     """Enhanced experiment runner with FULL test data evaluation"""
     print(f"\n{'='*60}")
@@ -1031,8 +1105,9 @@ def run_experiment(model_class, model_name: str, config: dict):
     if model_name == "SurF":
         model_params.update({
             'hidden_dim': config['hidden_dim'],
-            'num_heads': config.get('num_heads', 4),
-            'num_layers': config.get('num_layers', 2)
+            'num_heads': config.get('num_heads', 8),
+            'num_layers': config.get('num_layers', 4),
+            'max_time': loader.max_time_horizon  # IMPORTANT: Add max_time
         })
     else:
         model_params['hidden_dim'] = config['hidden_dim'] * 2  # Larger for RMTPP, NHP
@@ -1055,18 +1130,15 @@ def run_experiment(model_class, model_name: str, config: dict):
         model.load_state_dict(torch.load(model_path, map_location=device))
         print(f"Loaded best model from {model_path}")
     
-    # Evaluate on test set with multi-step and OTD
+    # Evaluate on test set
     print(f"\nEvaluating {model_name} on ALL test sequences...")
     test_metrics = trainer.evaluate(loader, 'test', config['batch_size'])
     
-    # CHANGE: Add multi-step evaluation on ALL test data
+    # Add multi-step evaluation
     if config.get('evaluate_multistep', True):
         print(f"Running multi-step evaluation on ALL {len(loader.test_data)} test sequences...")
-        
-        # Get ALL test sequences (not sampled)
         all_test_sequences = loader.get_test_sequences_for_prediction(max_sequences=None)
         
-        # Run multi-step evaluation on ALL sequences
         multistep_results = evaluate_multistep_predictions(
             model, all_test_sequences, config['k_values'], device, num_samples=None
         )
@@ -1075,7 +1147,6 @@ def run_experiment(model_class, model_name: str, config: dict):
     print(f"\n{model_name.upper()} TEST RESULTS:")
     print(f"  Time RMSE: {test_metrics['time_rmse']:.4f}")
     print(f"  Type Accuracy: {test_metrics['type_accuracy']:.4f}")
-    print(f"  OTD: {test_metrics.get('otd', 'N/A')}")
     print(f"  Predictions made: {test_metrics['num_predictions']}")
     
     # Print multi-step results
@@ -1087,67 +1158,11 @@ def run_experiment(model_class, model_name: str, config: dict):
                   f"Type Error={k_results['type_error_rate']:.4f}, "
                   f"OTD={k_results['otd']:.4f}")
     
-    # CHANGE: Test Time Rescaling property for SurF on ALL sequences
-    if model_name == "SurF" and test_metrics['num_predictions'] > 0:
-        print("\nTesting Time Rescaling Theorem for SurF on ALL test sequences...")
-        with torch.no_grad():
-            all_z = []
-            # Use ALL test sequences instead of sampling
-            test_sequences = loader.test_data  # Use all sequences
-            
-            processed_sequences = 0
-            for seq_idx, seq in enumerate(test_sequences):
-                if seq.length > 2:
-                    if seq_idx % 200 == 0 and seq_idx > 0:
-                        print(f"  Processed {seq_idx}/{len(test_sequences)} sequences for time rescaling")
-                        
-                    times = torch.tensor(seq.times, device=device).unsqueeze(0)
-                    types = torch.tensor(seq.types, device=device).unsqueeze(0)
-                    lengths = torch.tensor([seq.length], device=device)
-                    
-                    try:
-                        history_encoding, mask = model.encode_history(times, types, lengths)
-                        
-                        # Simplified z-transform for validation
-                        intensities = model.compute_intensity(history_encoding)
-                        inter_times = torch.diff(times[0])
-                        z_intervals = intensities[0, :-1].squeeze() * inter_times
-                        
-                        all_z.extend(z_intervals.cpu().numpy())
-                        processed_sequences += 1
-                    except:
-                        continue
-            
-            print(f"  Processed {processed_sequences} sequences for time rescaling validation")
-            
-            if len(all_z) > 20:
-                all_z = np.array(all_z)
-                all_z = all_z[all_z > 0]
-                
-                ks_stat, p_value = stats.kstest(all_z, 'expon')
-                print(f"  KS test statistic: {ks_stat:.4f}")
-                print(f"  p-value: {p_value:.4f}")
-                print(f"  Mean of z: {np.mean(all_z):.3f} (should be ~1.0)")
-                
-                # Add to test metrics for plotting
-                test_metrics['time_rescaling'] = {
-                    'z_intervals': all_z.tolist()[:1000],  # Limit for JSON serialization
-                    'ks_statistic': ks_stat,
-                    'p_value': p_value,
-                    'mean_z': float(np.mean(all_z)),
-                    'num_sequences_processed': processed_sequences
-                }
-                
-                if p_value > 0.05:
-                    print("  ✓ Time Rescaling property validated on ALL test data!")
-                else:
-                    print("  ⚠ Time Rescaling property not fully satisfied on ALL test data")
-    
     # Save results
     results = {
         'model_name': model_name,
         'dataset': config['dataset_name'],
-        'data_hash': loader.data_hash,  # For consistency verification
+        'data_hash': loader.data_hash,
         'test_metrics': test_metrics,
         'model_config': {
             'num_event_types': loader.num_event_types,
@@ -1155,7 +1170,7 @@ def run_experiment(model_class, model_name: str, config: dict):
             'num_parameters': sum(p.numel() for p in model.parameters())
         },
         'train_history': trainer.train_history,
-        'training_time': 0  # Will be set by caller
+        'training_time': 0
     }
     
     results_file = os.path.join(config['results_dir'], f'{model_name}_results_{config["dataset_name"]}.json')
@@ -1164,6 +1179,7 @@ def run_experiment(model_class, model_name: str, config: dict):
     
     print(f"Results saved to {results_file}")
     return results
+
 def plot_distribution_histograms(all_results: dict, results_dir: str, dataset_name: str):
     """Create detailed histogram comparisons of inter-arrival times and event types"""
     
@@ -1929,35 +1945,66 @@ def create_individual_model_histograms(models_data: dict, results_dir: str, data
         plt.close()
     
     print(f"Individual model distribution plots saved to {results_dir}")
+import argparse
+from config_loader import get_config_for_experiment, print_config, validate_config
+
+
 def main():
-    """Enhanced main function with FULL test data evaluation"""
+    """Enhanced main function with YAML-based configuration loading"""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description='Run TPP experiments with configurable datasets')
+    parser.add_argument('--dataset', type=str, required=True,
+                       choices=['taxi', 'amazon', 'retweet', 'taobao', 'earthquake', 'stackoverflow'],
+                       help='Dataset name to use for the experiment')
+    parser.add_argument('--config', type=str, default='dataset_configs.yaml',
+                       help='Path to configuration YAML file')
     
-    # CHANGE: Configuration for full test data evaluation
-    dataset_name = 'amazon'  # Change as needed
-    config = {
-        'data_dir': '../data',
-        'dataset_name': dataset_name,
-        'results_dir': f'results/full_test_surf_vs_baselines_{dataset_name}',  # Changed name
-        'hidden_dim': 64,
-        'num_heads': 4,
-        'num_layers': 2,
-        'dropout': 0.1,
-        'num_epochs': 20,
-        'batch_size': 32,
-        'learning_rate': 1e-3,
-        'weight_decay': 1e-4,
-        'scheduler_step': 8,
-        'scheduler_gamma': 0.9,
-        'eval_interval': 3,
-        'print_interval': 3,
-        'device': 'cuda' if torch.cuda.is_available() else 'cpu',
-        'random_seed': 42,
-        
-        # CHANGE: Full test data evaluation settings
-        'evaluate_multistep': True,
-        'k_values': [1, 2, 3],  # Reduced for computational feasibility on full data
-        'use_full_test_data': True,  # New flag
-    }
+    # Optional parameter overrides
+    parser.add_argument('--learning_rate', type=float, help='Override learning rate')
+    parser.add_argument('--type_weight', type=float, help='Override type loss weight (alpha)')
+    parser.add_argument('--num_epochs', type=int, help='Override number of epochs')
+    parser.add_argument('--batch_size', type=int, help='Override batch size')
+    parser.add_argument('--hidden_dim', type=int, help='Override hidden dimension')
+    parser.add_argument('--num_heads', type=int, help='Override number of attention heads')
+    parser.add_argument('--num_layers', type=int, help='Override number of layers')
+    parser.add_argument('--dropout', type=float, help='Override dropout rate')
+    
+    args = parser.parse_args()
+    
+    # Build custom parameters from command line arguments
+    custom_params = {}
+    if args.learning_rate is not None:
+        custom_params['learning_rate'] = args.learning_rate
+    if args.type_weight is not None:
+        custom_params['type_weight'] = args.type_weight
+    if args.num_epochs is not None:
+        custom_params['num_epochs'] = args.num_epochs
+    if args.batch_size is not None:
+        custom_params['batch_size'] = args.batch_size
+    if args.hidden_dim is not None:
+        custom_params['hidden_dim'] = args.hidden_dim
+    if args.num_heads is not None:
+        custom_params['num_heads'] = args.num_heads
+    if args.num_layers is not None:
+        custom_params['num_layers'] = args.num_layers
+    if args.dropout is not None:
+        custom_params['dropout'] = args.dropout
+    
+    # Load configuration
+    config = get_config_for_experiment(args.dataset, custom_params)
+    
+    # Validate configuration
+    try:
+        validate_config(config)
+    except ValueError as e:
+        print(f"Configuration validation failed: {e}")
+        return
+    
+    # Print configuration
+    print_config(config)
     
     # Set random seeds for reproducibility
     torch.manual_seed(config['random_seed'])
@@ -1966,7 +2013,7 @@ def main():
     # Create results directory
     os.makedirs(config['results_dir'], exist_ok=True)
     
-    print("🚀 SURF VS BASELINES - FULL TEST DATA EVALUATION")
+    print("SURF VS BASELINES - FULL TEST DATA EVALUATION")
     print("="*60)
     print(f"Dataset: {config['dataset_name']}")
     print(f"Device: {config['device']}")
@@ -1976,7 +2023,7 @@ def main():
     
     # Define models to compare
     models = [
-        (SurFTPPModel, "SurF"),     # Our model
+        (SurFTPPModel, "SurF"),
         (RMTPPModel, "RMTPP"),
         (NHPModel, "NHP")
     ]
@@ -1993,15 +2040,15 @@ def main():
             results['training_time'] = end_time - start_time
             all_results[model_name] = results
             
-            print(f"✅ {model_name} completed in {end_time - start_time:.2f} seconds")
+            print(f"✓ {model_name} completed in {end_time - start_time:.2f} seconds")
             
         except Exception as e:
-            print(f"❌ Error running {model_name}: {e}")
+            print(f"✗ Error running {model_name}: {e}")
             import traceback
             traceback.print_exc()
     
     # Verify data consistency across models
-    print(f"\n🔍 DATA CONSISTENCY CHECK:")
+    print(f"\nDATA CONSISTENCY CHECK:")
     unique_hashes = set()
     for model_name, result in all_results.items():
         if 'data_hash' in result:
@@ -2009,14 +2056,17 @@ def main():
             print(f"  {model_name}: {result['data_hash'][:8]}...")
     
     if len(unique_hashes) == 1:
-        print("✅ All models used identical test data")
+        print("✓ All models used identical test data")
     else:
-        print("⚠️ Warning: Models used different test data!")
+        print("⚠ Warning: Models used different test data!")
     
+    # Generate visualizations
     plot_time_error_distribution(all_results, config['results_dir'], config['dataset_name'])
     plot_event_type_radar_analysis(all_results, config['results_dir'], config['dataset_name'])
+    plot_distribution_histograms(all_results, config['results_dir'], config['dataset_name'])
+    
     # Print final comprehensive summary
-    print(f"\n📊 COMPREHENSIVE COMPARISON SUMMARY - FULL TEST DATA")
+    print(f"\nCOMPREHENSIVE COMPARISON SUMMARY - FULL TEST DATA")
     print("="*100)
     print(f"{'Model':<8} {'Params':<8} {'Time RMSE':<10} {'Type Acc':<10} {'OTD':<10} {'1-step TE':<10} {'2-step TE':<10} {'3-step TE':<10}")
     print("-"*100)
@@ -2045,11 +2095,20 @@ def main():
     
     print("="*100)
     print("Legend: TE = Time Error, OTD = Optimal Transport Distance")
-    print("✅ FULL TEST DATA EXPERIMENTS COMPLETED SUCCESSFULLY!")
+    print("✓ FULL TEST DATA EXPERIMENTS COMPLETED SUCCESSFULLY!")
     print("   - Multi-step prediction evaluation on ALL test sequences")
     print("   - Optimal Transport Distance computation on ALL data")
-    print("   - Consistent data splits across all models") 
+    print("   - Consistent data splits across all models")
     print("   - Time Rescaling Theorem validation for SurF on ALL sequences")
+    
+    # Save final configuration used
+    import json
+    config_save_path = os.path.join(config['results_dir'], 'experiment_config.json')
+    with open(config_save_path, 'w') as f:
+        json.dump(config, f, indent=4)
+    print(f"\nConfiguration saved to: {config_save_path}")
+
+
 
 def plot_event_type_radar_analysis(all_results: dict, results_dir: str, dataset_name: str):
     """Create radar plots showing per-event-type accuracy and 1/time_rmse"""

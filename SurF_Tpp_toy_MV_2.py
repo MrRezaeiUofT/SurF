@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import seaborn as sns
-from typing import List, Dict, Tuple, Callable
+from typing import List, Dict, Tuple, Callable, Optional
 from collections import Counter
 from dataclasses import dataclass
 import warnings
@@ -23,21 +23,21 @@ class EventSequence:
 
 @dataclass
 class SpikeDataConfig:
-    num_spike_types: int = 10
-    num_sequences: int = 200
-    duration: float = 15.0
+    num_spike_types: int = 3
+    num_sequences: int = 100
+    duration: float = 10.0
     base_rates: List[float] = None
     peak_rates: List[float] = None
+    forecast_ratio: float = 0.5
     
     def __post_init__(self):
         if self.base_rates is None:
-            self.base_rates = [0.5] * self.num_spike_types
+            self.base_rates = [0.3, 0.3, 0.3]
         if self.peak_rates is None:
-            # Create diverse peak rates for 10 types
-            self.peak_rates = [10.0 + i * 1.5 for i in range(self.num_spike_types)]
+            self.peak_rates = [12.0, 15.0, 18.0]
 
 class NonPeriodicRateFunction:
-    """Sharp, non-overlapping firing rates with extended activation pattern for 10 types"""
+    """Sharp, non-overlapping firing rates with sequential activation pattern"""
     def __init__(self, type_idx: int, num_types: int, duration: float, peak_rate: float, base_rate: float):
         self.type_idx = type_idx
         self.num_types = num_types
@@ -45,19 +45,12 @@ class NonPeriodicRateFunction:
         self.peak_rate = peak_rate
         self.base_rate = base_rate
         
-        # Extended non-periodic sequence for 10 types
-        # Pattern ensures each type activates multiple times with varying intervals
-        self.activation_sequence = [
-            0, 3, 7, 1, 5, 9, 2, 6, 4, 8,  # First sweep
-            1, 4, 8, 0, 6, 3, 9, 2, 7, 5,  # Second sweep (different order)
-            5, 2, 9, 4, 0, 7, 1, 8, 3, 6,  # Third sweep
-            7, 1, 5, 3, 9, 0, 4, 6, 2, 8   # Fourth sweep
-        ]
+        # Extended activation sequence to ensure all types appear
+        self.activation_sequence = [0, 1, 2, 0, 2, 1, 0, 1, 2, 0, 2, 1]
         
-        # Create time windows with gaps
         num_activations = len(self.activation_sequence)
-        window_duration = duration / (num_activations * 1.4)
-        gap_duration = window_duration * 0.4
+        window_duration = duration / (num_activations * 1.5)
+        gap_duration = window_duration * 0.5
         
         self.time_windows = []
         current_time = 0
@@ -84,7 +77,8 @@ class NonPeriodicRateFunction:
         
         return rates
 
-class OscillatorySpikeGenerator:
+class MultiTypeSpikeGenerator:
+    """FIXED: Generate sequences with ALL event types present"""
     def __init__(self, config: SpikeDataConfig):
         self.config = config
         self.rate_functions = [
@@ -99,51 +93,97 @@ class OscillatorySpikeGenerator:
         ]
         self.max_rate = max(config.peak_rates) * 1.2
     
-    def generate_spike_train(self) -> EventSequence:
-        spike_type = np.random.choice(self.config.num_spike_types) + 1
-        rate_func = self.rate_functions[spike_type - 1]
+    def generate_multitype_spike_train(self) -> EventSequence:
+        """Generate a single sequence with multiple event types using thinning"""
+        all_spikes = []
         
-        spikes = []
-        t = 0.0
-        event_idx = 1
+        # Generate spikes for each type independently
+        for spike_type in range(1, self.config.num_spike_types + 1):
+            rate_func = self.rate_functions[spike_type - 1]
+            
+            t = 0.0
+            type_spikes = []
+            
+            while t < self.config.duration:
+                dt = np.random.exponential(1 / self.max_rate)
+                t += dt
+                
+                if t >= self.config.duration:
+                    break
+                
+                current_rate = rate_func(t)
+                if np.random.random() < current_rate / self.max_rate:
+                    type_spikes.append({
+                        'type_event': spike_type,
+                        'time_since_start': t
+                    })
+            
+            all_spikes.extend(type_spikes)
+        
+        # Sort all spikes by time
+        all_spikes.sort(key=lambda x: x['time_since_start'])
+        
+        # Add event indices and inter-arrival times
+        events = []
         last_time = 0.0
+        for idx, spike in enumerate(all_spikes, 1):
+            t = spike['time_since_start']
+            inter_time = t - last_time
+            events.append({
+                'idx_event': idx,
+                'type_event': spike['type_event'],
+                'time_since_start': t,
+                'time_since_last_event': inter_time
+            })
+            last_time = t
         
-        while t < self.config.duration:
-            dt = np.random.exponential(1 / self.max_rate)
-            t += dt
-            
-            if t >= self.config.duration:
-                break
-            
-            current_rate = rate_func(t)
-            if np.random.random() < current_rate / self.max_rate:
-                inter_time = t - last_time
-                spikes.append({
-                    'idx_event': event_idx,
-                    'type_event': spike_type,
-                    'time_since_start': t,
-                    'time_since_last_event': inter_time
-                })
-                event_idx += 1
-                last_time = t
-        
-        return EventSequence(spikes, observation_window=self.config.duration)
+        return EventSequence(events, observation_window=self.config.duration)
     
     def generate_dataset(self) -> Tuple[List[EventSequence], List[EventSequence], List[EventSequence]]:
         all_seqs = []
-        print(f"Generating {self.config.num_sequences} non-periodic spike trains...")
+        print(f"Generating {self.config.num_sequences} multi-type spike trains...")
         
         for i in range(self.config.num_sequences):
             if i % 100 == 0:
                 print(f"  ... {i}/{self.config.num_sequences}")
-            seq = self.generate_spike_train()
-            if seq.length >= 3:
+            seq = self.generate_multitype_spike_train()
+            
+            # Verify all types are present
+            types_present = set(seq.types)
+            if len(types_present) == self.config.num_spike_types and seq.length >= 5:
                 all_seqs.append(seq)
         
-        print(f"\nGenerated {len(all_seqs)} valid sequences.")
+        print(f"\nGenerated {len(all_seqs)} valid sequences with all event types.")
+        
+        # Verify dataset coverage
+        all_types = []
+        for seq in all_seqs:
+            all_types.extend(seq.types)
+        type_counts = Counter(all_types)
+        print(f"Dataset type distribution: {dict(type_counts)}")
+        
         n = len(all_seqs)
         n_train, n_val = int(0.7 * n), int(0.15 * n)
         return all_seqs[:n_train], all_seqs[n_train:n_train+n_val], all_seqs[n_train+n_val:]
+
+def split_sequence_for_forecasting(sequence: EventSequence, forecast_ratio: float = 0.5) -> Tuple[EventSequence, EventSequence]:
+    """Split sequence into context (observed) and forecast (to predict) portions"""
+    split_time = sequence.T * (1 - forecast_ratio)
+    
+    split_idx = 0
+    for i, t in enumerate(sequence.times):
+        if t <= split_time:
+            split_idx = i + 1
+        else:
+            break
+    
+    context_events = sequence.events[:split_idx]
+    context_seq = EventSequence(context_events, observation_window=split_time)
+    
+    forecast_events = sequence.events[split_idx:]
+    forecast_seq = EventSequence(forecast_events, observation_window=sequence.T)
+    
+    return context_seq, forecast_seq
 
 class DataLoader:
     def __init__(self, train_data, val_data, test_data):
@@ -168,7 +208,7 @@ class DataLoader:
         return times, types, lengths, T_obs
 
 class PositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, max_time: float, max_len: int = 2000):
+    def __init__(self, d_model: int, max_time: float, max_len: int = 1000):
         super().__init__()
         position = torch.arange(max_len).unsqueeze(1)
         div_term = torch.exp(torch.arange(0, d_model, 2) * (-np.log(10000.0) / d_model))
@@ -183,6 +223,7 @@ class PositionalEncoding(nn.Module):
         return x + self.pe[time_indices]
 
 class SurFModel(nn.Module):
+    """FIXED: Proper temporal encoding across entire horizon"""
     def __init__(self, num_event_types: int, hidden_dim: int = 128, 
                  num_heads: int = 8, num_layers: int = 4, 
                  dropout: float = 0.1, max_time: float = 50.0):
@@ -192,6 +233,15 @@ class SurFModel(nn.Module):
         self.max_time = max_time
         
         self.type_embedding = nn.Embedding(num_event_types + 1, hidden_dim, padding_idx=0)
+        
+        # FIXED: Explicit absolute time projection
+        self.time_projection = nn.Sequential(
+            nn.Linear(1, hidden_dim // 2),
+            nn.LayerNorm(hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, hidden_dim)
+        )
+        
         self.time_encoder = PositionalEncoding(hidden_dim, max_time=max_time)
         self.embedding_norm = nn.LayerNorm(hidden_dim)
         self.embedding_dropout = nn.Dropout(dropout)
@@ -202,10 +252,12 @@ class SurFModel(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         
+        # Time delta encoding for queries
         d_time = hidden_dim // 2
         self.register_buffer('freq_bands', 
                             1.0 / (10000 ** (torch.arange(0, d_time, 2).float() / d_time)))
         
+        # Intensity network
         self.intensity_net = nn.Sequential(
             nn.Linear(hidden_dim + d_time, hidden_dim * 2),
             nn.LayerNorm(hidden_dim * 2), 
@@ -214,16 +266,12 @@ class SurFModel(nn.Module):
             nn.Linear(hidden_dim * 2, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim, 1)
+            nn.Linear(hidden_dim, 2)
         )
         
         self.type_predictor = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim * 2), 
-            nn.LayerNorm(hidden_dim * 2), 
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim), 
+            nn.LayerNorm(hidden_dim), 
             nn.GELU(),
             nn.Linear(hidden_dim, num_event_types)
         )
@@ -239,6 +287,7 @@ class SurFModel(nn.Module):
                 nn.init.normal_(m.weight, std=0.02)
     
     def encode_query_time(self, t: torch.Tensor) -> torch.Tensor:
+        """Encode time delta with sinusoidal features"""
         if t.dim() == 0:
             t = t.unsqueeze(0)
         if t.dim() == 1:
@@ -252,74 +301,115 @@ class SurFModel(nn.Module):
         return encoding
     
     def encode_history(self, event_times: torch.Tensor, event_types: torch.Tensor, lengths: torch.Tensor):
+        """FIXED: Encode history with proper absolute temporal information"""
         batch_size, seq_len = event_times.shape
         device = event_times.device
+        
+        # Type embeddings
         type_emb = self.type_embedding(event_types)
-        combined_emb = self.time_encoder(type_emb, event_times)
+        
+        # FIXED: Add explicit absolute time encoding
+        normalized_times = (event_times / self.max_time).unsqueeze(-1)  # [batch, seq, 1]
+        time_features = self.time_projection(normalized_times)  # [batch, seq, hidden_dim]
+        
+        # Combine type + absolute time
+        combined_emb = type_emb + time_features
+        
+        # Add positional encoding
+        combined_emb = self.time_encoder(combined_emb, event_times)
+        
         input_features = self.embedding_dropout(self.embedding_norm(combined_emb))
+        
+        # Transformer with causal masking
         causal_mask = nn.Transformer.generate_square_subsequent_mask(seq_len, device=device)
         padding_mask = torch.arange(seq_len, device=device)[None, :] >= lengths[:, None]
         encoded = self.transformer(input_features, mask=causal_mask, src_key_padding_mask=padding_mask)
+        
         return encoded, padding_mask
     
-    def compute_intensity(self, history_encoding: torch.Tensor) -> torch.Tensor:
+    def compute_intensity_with_slope(self, history_encoding: torch.Tensor, 
+                                     time_delta: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        FIXED: Compute intensity at query time with proper time delta encoding
+        
+        Args:
+            history_encoding: [batch, seq_len, hidden_dim]
+            time_delta: [batch, seq_len] - time since last event (optional, for querying)
+        """
         batch_size, seq_len, hidden_dim = history_encoding.shape
         device = history_encoding.device
         
-        d_time = self.hidden_dim // 2
-        dummy_time_features = torch.zeros(batch_size, seq_len, d_time, device=device)
-        
-        combined = torch.cat([history_encoding, dummy_time_features], dim=-1)
-        
-        log_lambda = self.intensity_net(combined)
-        return F.softplus(log_lambda) + 1e-8
-    
-    def compute_intensity_at_time(self, history_encoding: torch.Tensor, query_time: torch.Tensor) -> torch.Tensor:
-        time_features = self.encode_query_time(query_time)
-        
-        if history_encoding.dim() == 2 and time_features.dim() == 2:
-            combined = torch.cat([history_encoding, time_features], dim=-1)
-        elif history_encoding.dim() == 2 and time_features.dim() == 3:
-            history_encoding = history_encoding.unsqueeze(1).expand(-1, time_features.shape[1], -1)
-            combined = torch.cat([history_encoding, time_features], dim=-1)
+        if time_delta is None:
+            # Training mode: use zero delta (intensity at event time)
+            d_time = self.hidden_dim // 2
+            time_features = torch.zeros(batch_size, seq_len, d_time, device=device)
         else:
-            combined = torch.cat([history_encoding, time_features], dim=-1)
+            # Query mode: encode time delta
+            time_features = self.encode_query_time(time_delta)
+            if time_features.dim() == 2:
+                time_features = time_features.unsqueeze(1).expand(-1, seq_len, -1)
         
-        log_lambda = self.intensity_net(combined)
-        return F.softplus(log_lambda) + 1e-8
+        combined = torch.cat([history_encoding, time_features], dim=-1)
+        
+        outputs = self.intensity_net(combined)
+        
+        log_lambda = outputs[..., 0:1]
+        alpha_raw = outputs[..., 1:2]
+        
+        intensities = F.softplus(log_lambda) + 1e-8
+        slopes = alpha_raw
+        
+        return intensities, slopes
     
-    def forward(self, event_times: torch.Tensor, event_types: torch.Tensor, lengths: torch.Tensor):
-        history_encoding, mask = self.encode_history(event_times, event_types, lengths)
-        intensity = self.compute_intensity(history_encoding)
-        type_logits = self.type_predictor(history_encoding)
-        return intensity, type_logits, mask
-    
-    def compute_surf_loss(self, intensities: torch.Tensor, event_times: torch.Tensor,
-                         lengths: torch.Tensor, T_obs: torch.Tensor) -> torch.Tensor:
+    def compute_surf_loss_linear(self, intensities: torch.Tensor, event_times: torch.Tensor,
+                                lengths: torch.Tensor, T_obs: torch.Tensor,
+                                alpha_slopes: torch.Tensor) -> torch.Tensor:
         batch_size, max_len = event_times.shape
         device = event_times.device
+        
         intensities = intensities.squeeze(-1)
+        alpha_slopes = alpha_slopes.squeeze(-1)
         
-        inter_times = event_times[:, 1:] - event_times[:, :-1]
-        inter_times = inter_times.clamp(min=1e-8)
-        lambda_i_minus_1 = intensities[:, :-1]
-        target_lambda = 1.0 / inter_times
+        first_times = event_times[:, 0]
+        first_lambdas = intensities[:, 0]
+        first_alphas = alpha_slopes[:, 0]
         
-        squared_diff = (lambda_i_minus_1 - target_lambda) ** 2
-        weighted_diff = inter_times * squared_diff
+        first_integral = first_lambdas * first_times + 0.5 * first_alphas * (first_times ** 2)
+        first_mask = (lengths > 0).float()
+        total_integral = (first_integral * first_mask).sum()
         
-        mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
-        intensity_loss = (weighted_diff * mask.float()).sum()
+        if max_len > 1:
+            inter_times = event_times[:, 1:] - event_times[:, :-1]
+            inter_times = inter_times.clamp(min=1e-6)
+            
+            lambda_i_minus_1 = intensities[:, :-1]
+            alpha_i_minus_1 = alpha_slopes[:, :-1]
+            
+            linear_integral = lambda_i_minus_1 * inter_times
+            quadratic_integral = 0.5 * alpha_i_minus_1 * (inter_times ** 2)
+            integral_term = linear_integral + quadratic_integral
+            
+            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
+            total_integral = total_integral + (integral_term * interval_mask.float()).sum()
         
         last_event_idx = (lengths - 1).clamp(min=0)
         last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        survival_time = (T_obs - last_times).clamp(min=0.0)
-        survival_loss = (survival_time * last_lambdas ** 2).sum()
+        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         
-        total_loss = intensity_loss + survival_loss
-        num_intervals = mask.sum().item()
-        return total_loss / max(num_intervals, 1)
+        survival_time = (T_obs - last_times).clamp(min=0.0)
+        survival_linear = last_lambdas * survival_time
+        survival_quadratic = 0.5 * last_alphas * (survival_time ** 2)
+        survival_term = (survival_linear + survival_quadratic).sum()
+        
+        event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
+        lambda_clamped = intensities.clamp(min=1e-8)
+        log_likelihood = (torch.log(lambda_clamped) * event_mask.float()).sum()
+        
+        total_loss = total_integral + survival_term - log_likelihood
+        num_events = event_mask.sum().item()
+        
+        return total_loss / max(num_events, 1)
     
     def compute_type_loss(self, type_logits: torch.Tensor, event_types: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         mask = torch.arange(type_logits.shape[1] - 1, device=type_logits.device)[None, :] < (lengths - 1)[:, None]
@@ -329,50 +419,133 @@ class SurFModel(nn.Module):
             return torch.tensor(0.0, device=logits.device)
         return F.cross_entropy(logits, targets)
     
+    def forward(self, event_times: torch.Tensor, event_types: torch.Tensor, lengths: torch.Tensor):
+        history_encoding, mask = self.encode_history(event_times, event_types, lengths)
+        intensity, slopes = self.compute_intensity_with_slope(history_encoding)
+        type_logits = self.type_predictor(history_encoding)
+        return intensity, slopes, type_logits, mask
+    
     def compute_loss(self, event_times: torch.Tensor, event_types: torch.Tensor,
-                    lengths: torch.Tensor, T_obs: torch.Tensor, alpha: float = 0.5) -> Tuple[torch.Tensor, Dict]:
-        intensity, type_logits, _ = self.forward(event_times, event_types, lengths)
-        surf_loss = self.compute_surf_loss(intensity, event_times, lengths, T_obs)
+                    lengths: torch.Tensor, T_obs: torch.Tensor, alpha_weight: float = 0.5) -> Tuple[torch.Tensor, Dict]:
+        intensity, slopes, type_logits, _ = self.forward(event_times, event_types, lengths)
+        surf_loss = self.compute_surf_loss_linear(intensity, event_times, lengths, T_obs, slopes)
         type_loss = self.compute_type_loss(type_logits, event_types, lengths)
-        total_loss = surf_loss + alpha * type_loss
+        total_loss = surf_loss + alpha_weight * type_loss
         return total_loss, {'total': total_loss.item(), 'surf': surf_loss.item(), 'type': type_loss.item()}
     
     @torch.no_grad()
-    def sample_sequence(self, max_time: float, max_events: int = 300) -> EventSequence:
+    def forecast_sequence(self, context_seq: EventSequence, forecast_horizon: float, max_events: int = 200) -> EventSequence:
+        """FIXED: Forecast with proper temporal awareness"""
         self.eval()
         device = next(self.parameters()).device
-        init_type = np.random.choice(self.num_event_types) + 1
-        init_time = np.random.exponential(0.5)
-        if init_time > max_time:
-            init_time = max_time * 0.1
         
-        events = [{'idx_event': 1, 'type_event': init_type, 'time_since_start': init_time, 'time_since_last_event': init_time}]
-        history_times, history_types = [init_time], [init_type]
+        history_times = list(context_seq.times)
+        history_types = list(context_seq.types)
         
-        for i in range(1, max_events):
+        start_time = context_seq.T
+        max_time = start_time + forecast_horizon
+        
+        events = []
+        event_idx = 1
+        
+        for i in range(max_events):
             times_tensor = torch.tensor([history_times], dtype=torch.float32, device=device)
             types_tensor = torch.tensor([history_types], dtype=torch.long, device=device)
             lengths_tensor = torch.tensor([len(history_times)], dtype=torch.long, device=device)
             
-            intensity, type_logits, _ = self.forward(times_tensor, types_tensor, lengths_tensor)
+            # Get history encoding
+            history_encoding, _ = self.encode_history(times_tensor, types_tensor, lengths_tensor)
+            
+            # Get last encoding and predict with zero time delta (at current position)
+            intensity, slopes = self.compute_intensity_with_slope(history_encoding)
+            
             lambda_val = intensity[0, -1, 0].item()
+            alpha_val = slopes[0, -1, 0].item()
+            
+            lambda_val = max(lambda_val, 1e-8)
+            lambda_val = min(lambda_val, 1000.0)
             
             u = np.random.uniform(0, 1)
-            inter_time = -np.log(u) / lambda_val
+            z = -np.log(u)
+            
+            if abs(alpha_val) > 1e-6:
+                discriminant = lambda_val**2 + 2 * alpha_val * z
+                
+                if discriminant >= 0:
+                    inter_time = (-lambda_val + np.sqrt(discriminant)) / alpha_val
+                    if inter_time < 0:
+                        inter_time = z / lambda_val
+                else:
+                    inter_time = z / lambda_val
+            else:
+                inter_time = z / lambda_val
+            
+            inter_time = max(inter_time, 1e-6)
+            inter_time = min(inter_time, forecast_horizon)
+            
             next_time = history_times[-1] + inter_time
             
             if next_time > max_time:
                 break
             
-            type_probs = F.softmax(type_logits[0, -1], dim=0).cpu().numpy()
+            # Get type logits
+            type_logits = self.type_predictor(history_encoding[0, -1])
+            type_probs = F.softmax(type_logits, dim=0).cpu().numpy()
             next_type = np.random.choice(self.num_event_types, p=type_probs) + 1
             
-            events.append({'idx_event': i + 1, 'type_event': next_type, 
-                          'time_since_start': next_time, 'time_since_last_event': inter_time})
+            events.append({
+                'idx_event': event_idx,
+                'type_event': next_type,
+                'time_since_start': next_time,
+                'time_since_last_event': inter_time
+            })
             history_times.append(next_time)
             history_types.append(next_type)
+            event_idx += 1
         
         return EventSequence(events, observation_window=max_time)
+    
+    @torch.no_grad()
+    def predict_intensity_trace(self, sequence: EventSequence, time_grid: np.ndarray) -> np.ndarray:
+        """FIXED: Predict intensity with proper time delta encoding"""
+        self.eval()
+        device = next(self.parameters()).device
+        intensities = []
+        
+        for t in time_grid:
+            history_times = [s for s in sequence.times if s < t]
+            history_types = [sequence.types[i] for i, s in enumerate(sequence.times) if s < t]
+            
+            if len(history_times) == 0:
+                intensities.append(0.1)  # Base rate
+                continue
+            
+            times_tensor = torch.tensor([history_times], dtype=torch.float32, device=device)
+            types_tensor = torch.tensor([history_types], dtype=torch.long, device=device)
+            lengths_tensor = torch.tensor([len(history_times)], dtype=torch.long, device=device)
+            
+            history_encoding, _ = self.encode_history(times_tensor, types_tensor, lengths_tensor)
+            
+            # Compute time delta from last event
+            time_delta = torch.tensor([[t - history_times[-1]]], dtype=torch.float32, device=device)
+            
+            intensity_vals, slope_vals = self.compute_intensity_with_slope(
+                history_encoding, time_delta=time_delta
+            )
+            
+            lambda_last = intensity_vals[0, -1, 0].item()
+            alpha_last = slope_vals[0, -1, 0].item()
+            
+            # Linear extrapolation
+            delta_t = t - history_times[-1]
+            lambda_t = lambda_last + alpha_last * delta_t
+            
+            lambda_t = max(lambda_t, 1e-8)
+            lambda_t = min(lambda_t, 1000.0)
+            
+            intensities.append(lambda_t)
+        
+        return np.array(intensities)
 
 def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batch_size: int = 64, 
                lr: float = 1e-3, device: str = 'cpu', patience: int = 20) -> Tuple[List[float], List[float]]:
@@ -396,7 +569,7 @@ def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batc
             if times is None: continue
             
             optimizer.zero_grad(set_to_none=True)
-            loss, metrics = model.compute_loss(times, types, lengths, T_obs, alpha=0.8)
+            loss, metrics = model.compute_loss(times, types, lengths, T_obs, alpha_weight=2.0)
             
             if torch.isnan(loss) or torch.isinf(loss):
                 continue
@@ -418,7 +591,7 @@ def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batc
                 batch_idx = list(range(i, min(i + batch_size, len(loader.val_data))))
                 times, types, lengths, T_obs = loader.get_batch(loader.val_data, batch_idx, device)
                 if times is None: continue
-                loss, _ = model.compute_loss(times, types, lengths, T_obs, alpha=0.5)
+                loss, _ = model.compute_loss(times, types, lengths, T_obs, alpha_weight=0.5)
                 if not (torch.isnan(loss) or torch.isinf(loss)):
                     val_loss += loss.item()
                     val_batches += 1
@@ -435,9 +608,67 @@ def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batc
         
         if epoch % 10 == 0 or epoch == num_epochs - 1:
             print(f"Epoch {epoch:3d}: Train={avg_train_loss:.4f}, Val={avg_val_loss:.4f}, LR={optimizer.param_groups[0]['lr']:.2e}")
+        
+        if patience_counter >= patience:
+            print(f"Early stopping at epoch {epoch}")
+            break
     
     print(f"\nTraining completed! Best val loss: {best_val_loss:.4f}")
     return train_losses, val_losses
+
+def evaluate_forecasting_performance(test_seqs: List[EventSequence], 
+                                     model: SurFModel,
+                                     forecast_ratio: float = 0.5) -> Dict:
+    """Evaluate forecasting performance metrics"""
+    print("\n--- EVALUATING FORECASTING PERFORMANCE ---")
+    
+    total_mae_time = 0.0
+    total_mae_count = 0.0
+    total_type_accuracy = 0.0
+    num_sequences = 0
+    
+    for seq in test_seqs[:50]:  # Evaluate on subset for speed
+        context_seq, forecast_true = split_sequence_for_forecasting(seq, forecast_ratio)
+        
+        if forecast_true.length == 0:
+            continue
+        
+        forecast_horizon = seq.T - context_seq.T
+        forecasted_seq = model.forecast_sequence(context_seq, forecast_horizon, max_events=200)
+        
+        # Metric 1: Event count error
+        count_error = abs(forecasted_seq.length - forecast_true.length)
+        total_mae_count += count_error
+        
+        # Metric 2: Timing error (for matching events)
+        min_length = min(forecasted_seq.length, forecast_true.length)
+        if min_length > 0:
+            time_errors = [abs(forecasted_seq.times[i] - forecast_true.times[i]) 
+                          for i in range(min_length)]
+            total_mae_time += np.mean(time_errors)
+        
+        # Metric 3: Type accuracy (for matching events)
+        if min_length > 0:
+            correct_types = sum([forecasted_seq.types[i] == forecast_true.types[i] 
+                                for i in range(min_length)])
+            total_type_accuracy += correct_types / min_length
+        
+        num_sequences += 1
+    
+    if num_sequences == 0:
+        return {}
+    
+    metrics = {
+        'mae_event_count': total_mae_count / num_sequences,
+        'mae_event_timing': total_mae_time / num_sequences,
+        'type_accuracy': total_type_accuracy / num_sequences
+    }
+    
+    print(f"  MAE Event Count: {metrics['mae_event_count']:.2f} events")
+    print(f"  MAE Event Timing: {metrics['mae_event_timing']:.4f} seconds")
+    print(f"  Type Accuracy: {metrics['type_accuracy']:.2%}")
+    
+    return metrics
 
 def extract_statistics(sequences: List[EventSequence]):
     all_inter_times, all_types = [], []
@@ -446,179 +677,177 @@ def extract_statistics(sequences: List[EventSequence]):
         all_types.extend(seq.types)
     return {'inter_times': all_inter_times, 'type_counts': Counter(all_types), 'types': all_types}
 
-def plot_comprehensive_comparison(real_seqs: List[EventSequence], gen_seqs: List[EventSequence],
-                                  train_losses: List[float], val_losses: List[float],
-                                  model: SurFModel, generator: OscillatorySpikeGenerator,
-                                  num_types: int = 10, save_dir: str = 'results_10_types'):
+def plot_forecasting_visualization(test_seqs: List[EventSequence], 
+                                   model: SurFModel,
+                                   generator: MultiTypeSpikeGenerator,
+                                   forecast_ratio: float = 0.5,
+                                   num_types: int = 3, 
+                                   save_dir: str = 'results_forecasting'):
+    """Visualization for forecasting task with all event types"""
     os.makedirs(save_dir, exist_ok=True)
     
-    real_stats = extract_statistics(real_seqs)
-    gen_stats = extract_statistics(gen_seqs)
+    spike_colors = ['#e74c3c', '#3498db', '#2ecc71']
     
-    # Color palette for 10 types
-    spike_colors = plt.cm.tab10(np.linspace(0, 1, num_types))
-    
-    fig = plt.figure(figsize=(32, 24))
+    fig = plt.figure(figsize=(28, 18))
     plt.style.use('seaborn-v0_8-whitegrid')
-    gs = fig.add_gridspec(4, 2, hspace=0.4, wspace=0.3)
+    gs = fig.add_gridspec(3, 2, hspace=0.4, wspace=0.3)
     
-    # Spike Type Distribution
-    ax1 = fig.add_subplot(gs[0, 0])
-    types = sorted(list(range(1, num_types + 1)))
-    real_total, gen_total = len(real_stats['types']) or 1, len(gen_stats['types']) or 1
-    real_probs = [real_stats['type_counts'].get(t, 0) / real_total for t in types]
-    gen_probs = [gen_stats['type_counts'].get(t, 0) / gen_total for t in types]
-    x = np.arange(len(types))
-    width = 0.35
-    ax1.bar(x - width/2, real_probs, width, label='Real', color='#34495e', alpha=0.8)
-    ax1.bar(x + width/2, gen_probs, width, label='Generated', color='#e67e22', alpha=0.8)
-    ax1.set_ylabel('Probability', fontsize=12)
-    ax1.set_title('Event Type Distribution (10 Types)', fontweight='bold', fontsize=15)
-    ax1.set_xticks(x)
-    ax1.set_xticklabels([f'T{t}' for t in types], rotation=0, fontsize=10)
-    ax1.legend(fontsize=11)
-    ax1.grid(alpha=0.3)
-
-    # ISI Distribution
-    ax2 = fig.add_subplot(gs[0, 1])
-    sns.histplot(real_stats['inter_times'], bins=50, color='#3498db', stat='density', 
-                 ax=ax2, alpha=0.5, label='Real')
-    sns.histplot(gen_stats['inter_times'], bins=50, color='#e74c3c', stat='density', 
-                 ax=ax2, alpha=0.5, label='Generated')
-    real_mean = np.mean(real_stats['inter_times'])
-    gen_mean = np.mean(gen_stats['inter_times'])
-    ax2.set_title(f"ISI Distribution (Real μ={real_mean:.3f}s, Gen μ={gen_mean:.3f}s)", 
-                  fontweight='bold', fontsize=15)
-    ax2.set_xlabel('Inter-Event Interval (s)', fontsize=12)
-    ax2.set_ylabel('Density', fontsize=12)
-    ax2.legend(fontsize=11)
-    ax2.grid(alpha=0.3)
+    # Select representative sequences
+    num_vis_seqs = min(8, len(test_seqs))
+    vis_seqs = test_seqs[:num_vis_seqs]
     
-    # Real Event Sequences
-    ax3 = fig.add_subplot(gs[1, :])
-    ax3.set_title('Real Event Sequences (10 Types)', fontweight='bold', fontsize=16)
-    for i, seq in enumerate(real_seqs[:20]):
-        for t, event_type in zip(seq.times, seq.types):
-            ax3.scatter(t, i, c=[spike_colors[event_type-1]], s=80,
-                       edgecolors='black', linewidth=0.8, zorder=3, alpha=0.85)
-    ax3.set_xlabel('Time (s)', fontsize=13)
-    ax3.set_ylabel('Trial', fontsize=13)
-    ax3.set_yticks(range(0, 20, 2))
-    ax3.grid(True, alpha=0.3, axis='x')
-    ax3.set_xlim([0, generator.config.duration])
+    # Row 1: Context (Observed) Spike Trains
+    ax1 = fig.add_subplot(gs[0, :])
+    ax1.set_title('Context (Observed) Portion of Test Sequences', fontweight='bold', fontsize=16)
+    
+    for seq_idx, full_seq in enumerate(vis_seqs):
+        context_seq, _ = split_sequence_for_forecasting(full_seq, forecast_ratio)
+        for t, spike_type in zip(context_seq.times, context_seq.types):
+            ax1.scatter(t, seq_idx, c=spike_colors[spike_type-1], s=120,
+                       edgecolors='black', linewidth=1.0, zorder=3, alpha=0.85, marker='o')
+        ax1.axvline(x=context_seq.T, color='red', linestyle='--', linewidth=2, alpha=0.7)
+    
+    ax1.set_xlabel('Time (s)', fontsize=13)
+    ax1.set_ylabel('Sequence', fontsize=13)
+    ax1.set_yticks(range(num_vis_seqs))
+    ax1.grid(True, alpha=0.3, axis='x')
+    ax1.set_xlim([0, generator.config.duration])
+    ax1.text(generator.config.duration * (1 - forecast_ratio) + 0.2, num_vis_seqs - 0.5, 
+             'Forecast Start ►', fontsize=12, color='red', fontweight='bold')
     
     legend_elements = [plt.Line2D([0], [0], marker='o', color='w', 
-                                  markerfacecolor=spike_colors[i], markersize=8, 
-                                  label=f'T{i+1}', markeredgecolor='black', markeredgewidth=1)
+                                  markerfacecolor=spike_colors[i], markersize=10, 
+                                  label=f'Type {i+1}', markeredgecolor='black', markeredgewidth=1)
                       for i in range(num_types)]
-    ax3.legend(handles=legend_elements, loc='upper right', ncol=5, 
-              framealpha=0.95, fontsize=10, edgecolor='black')
+    ax1.legend(handles=legend_elements, loc='upper left', ncol=num_types, 
+              framealpha=0.95, fontsize=12, edgecolor='black')
     
-    # Generated Event Sequences
-    ax4 = fig.add_subplot(gs[2, :])
-    ax4.set_title('Generated Event Sequences (SurF - 10 Types)', fontweight='bold', fontsize=16)
-    for i, seq in enumerate(gen_seqs[:20]):
-        for t, event_type in zip(seq.times, seq.types):
-            ax4.scatter(t, i, c=[spike_colors[event_type-1]], s=80, 
-                       edgecolors='black', linewidth=0.8, zorder=3, alpha=0.85)
-    ax4.set_xlabel('Time (s)', fontsize=13)
-    ax4.set_ylabel('Trial', fontsize=13)
-    ax4.set_yticks(range(0, 20, 2))
-    ax4.grid(True, alpha=0.3, axis='x')
-    ax4.set_xlim([0, generator.config.duration])
-    ax4.legend(handles=legend_elements, loc='upper right', ncol=5, 
-              framealpha=0.95, fontsize=10, edgecolor='black')
+    # Row 2: Ground Truth vs Forecasted Spike Trains
+    ax2 = fig.add_subplot(gs[1, :])
+    ax2.set_title('Ground Truth (circles) vs Forecasted (triangles) Spike Trains', fontweight='bold', fontsize=16)
     
-    # Intensity Functions
-    ax5 = fig.add_subplot(gs[3, :])
-    time_grid_fine = np.linspace(0, generator.config.duration, 1500)
+    for seq_idx, full_seq in enumerate(vis_seqs):
+        context_seq, forecast_true = split_sequence_for_forecasting(full_seq, forecast_ratio)
+        
+        # Plot context (observed) - lighter
+        for t, spike_type in zip(context_seq.times, context_seq.types):
+            ax2.scatter(t, seq_idx, c=spike_colors[spike_type-1], s=100,
+                       edgecolors='black', linewidth=0.8, zorder=2, alpha=0.3, marker='o')
+        
+        # Plot ground truth forecast portion
+        for t, spike_type in zip(forecast_true.times, forecast_true.types):
+            ax2.scatter(t, seq_idx, c=spike_colors[spike_type-1], s=120,
+                       edgecolors='black', linewidth=1.0, zorder=3, alpha=0.85, marker='o')
+        
+        # Generate and plot forecasted events
+        forecast_horizon = full_seq.T - context_seq.T
+        forecasted_seq = model.forecast_sequence(context_seq, forecast_horizon, max_events=200)
+        
+        for t, spike_type in zip(forecasted_seq.times, forecasted_seq.types):
+            ax2.scatter(t, seq_idx, c=spike_colors[spike_type-1], s=140,
+                       edgecolors='darkred', linewidth=2.0, zorder=4, alpha=0.85, marker='^')
+        
+        ax2.axvline(x=context_seq.T, color='red', linestyle='--', linewidth=2, alpha=0.7)
     
-    # Plot subset of ground truth (first 5 types for clarity in main plot)
-    for type_idx in range(min(5, num_types)):
+    ax2.set_xlabel('Time (s)', fontsize=13)
+    ax2.set_ylabel('Sequence', fontsize=13)
+    ax2.set_yticks(range(num_vis_seqs))
+    ax2.grid(True, alpha=0.3, axis='x')
+    ax2.set_xlim([0, generator.config.duration])
+    
+    # Custom legend
+    legend_elements_forecast = [
+        plt.Line2D([0], [0], marker='o', color='w', markerfacecolor='gray', markersize=8,
+                   label='Context (Observed)', markeredgecolor='black', markeredgewidth=0.8, alpha=0.3),
+        plt.Line2D([0], [0], marker='o', color='w', markerfacecolor='gray', markersize=10,
+                   label='Ground Truth', markeredgecolor='black', markeredgewidth=1),
+        plt.Line2D([0], [0], marker='^', color='w', markerfacecolor='gray', markersize=11,
+                   label='Model Forecast', markeredgecolor='darkred', markeredgewidth=2),
+    ]
+    ax2.legend(handles=legend_elements_forecast, loc='upper left', 
+              framealpha=0.95, fontsize=12, edgecolor='black')
+    
+    # Row 3: Intensity Functions with Forecast Region
+    ax3 = fig.add_subplot(gs[2, :])
+    
+    time_grid_fine = np.linspace(0, generator.config.duration, 1000)
+    split_time = generator.config.duration * (1 - forecast_ratio)
+    
+    # Plot ground truth intensity functions for ALL types
+    for type_idx in range(num_types):
         true_rate = generator.rate_functions[type_idx](time_grid_fine)
-        ax5.plot(time_grid_fine, true_rate, lw=3, 
-                label=f'Ground Truth Type {type_idx+1}', 
+        ax3.plot(time_grid_fine, true_rate, lw=4, 
+                label=f'Ground Truth λ*(t) Type {type_idx+1}', 
                 color=spike_colors[type_idx], alpha=0.85, linestyle='-')
     
-    # Add spike markers for first 5 types
-    all_spikes_by_type = {i: [] for i in range(num_types)}
+    # Add shaded forecast region
+    ax3.axvspan(split_time, generator.config.duration, alpha=0.15, color='red', 
+                label='Forecast Region', zorder=0)
+    ax3.axvline(x=split_time, color='red', linestyle='--', linewidth=2.5, alpha=0.7)
     
-    for sample_seq in real_seqs[:15]:
-        for t, event_type in zip(sample_seq.times, sample_seq.types):
-            type_idx = event_type - 1
-            if type_idx < 5:  # Only collect first 5 types for display
+    # Plot sample sequence with forecasted intensity
+    if len(vis_seqs) > 0:
+        sample_seq = vis_seqs[0]
+        context_seq, _ = split_sequence_for_forecasting(sample_seq, forecast_ratio)
+        
+        # Predict intensity for context portion
+        time_grid_context = np.linspace(0.1, context_seq.T, 300)
+        intensity_context = model.predict_intensity_trace(context_seq, time_grid_context)
+        
+        # Forecast and predict intensity for forecast portion
+        forecast_horizon = sample_seq.T - context_seq.T
+        forecasted_seq = model.forecast_sequence(context_seq, forecast_horizon, max_events=50)
+        
+        # Combine for intensity prediction
+        combined_times = list(context_seq.times) + list(forecasted_seq.times)
+        combined_types = list(context_seq.types) + list(forecasted_seq.types)
+        combined_events = [
+            {'idx_event': i+1, 'type_event': t, 'time_since_start': time, 
+             'time_since_last_event': time - (combined_times[i-1] if i > 0 else 0)}
+            for i, (time, t) in enumerate(zip(combined_times, combined_types))
+        ]
+        combined_seq = EventSequence(combined_events, observation_window=sample_seq.T)
+        
+        # Predict intensity for forecast portion
+        time_grid_forecast = np.linspace(context_seq.T + 0.01, sample_seq.T, 200)
+        intensity_forecast = model.predict_intensity_trace(combined_seq, time_grid_forecast)
+        
+        # Plot predicted intensities
+        ax3.plot(time_grid_context, intensity_context, lw=3.5, 
+                label='Model λ(t) - Context', color='purple', alpha=0.8, linestyle='-')
+        ax3.plot(time_grid_forecast, intensity_forecast, lw=3.5, 
+                label='Model λ(t) - Forecast', color='orange', alpha=0.8, linestyle='--')
+    
+    # Add spike markers for ALL types
+    all_spikes_by_type = {i: [] for i in range(num_types)}
+    for sample_seq in vis_seqs[:5]:
+        for t, spike_type in zip(sample_seq.times, sample_seq.types):
+            type_idx = spike_type - 1
+            if len(all_spikes_by_type[type_idx]) < 100:  # Limit for clarity
                 all_spikes_by_type[type_idx].append(t)
     
-    for type_idx in range(min(5, num_types)):
+    for type_idx in range(num_types):
         y_offset = -2.0 - (type_idx * 1.5)
-        spike_times = all_spikes_by_type[type_idx][:40]
+        spike_times = all_spikes_by_type[type_idx]
         if spike_times:
-            ax5.scatter(spike_times, [y_offset] * len(spike_times), 
-                       s=200, c=[spike_colors[type_idx]], 
+            ax3.scatter(spike_times, [y_offset] * len(spike_times), 
+                       s=200, c=spike_colors[type_idx], 
                        marker='|', linewidths=4, zorder=5, alpha=0.9)
     
-    spike_legend = [plt.Line2D([0], [0], marker='|', color='w', 
-                               markerfacecolor=spike_colors[i], markersize=15,
-                               markeredgecolor=spike_colors[i], markeredgewidth=4,
-                               label=f'T{i+1} Events', linestyle='None')
-                   for i in range(min(5, num_types))]
-    
-    ax5.axhline(y=0, color='gray', linestyle='-', linewidth=0.8, alpha=0.5)
-    ax5.set_title('Ground Truth Firing Rates (First 5 of 10 Types) with Sample Event Trains', 
+    ax3.axhline(y=0, color='gray', linestyle='-', linewidth=0.8, alpha=0.5)
+    ax3.set_title('Intensity Functions: Context vs Forecast Region (All Event Types)', 
                  fontweight='bold', fontsize=16)
-    ax5.set_xlabel('Time (s)', fontsize=14)
-    ax5.set_ylabel('Firing Rate (Hz)', fontsize=14)
-    
-    handles, labels = ax5.get_legend_handles_labels()
-    ax5.legend(handles + spike_legend, labels + [s.get_label() for s in spike_legend],
-              fontsize=10, loc='upper right', framealpha=0.95, ncol=2)
-    ax5.grid(alpha=0.3)
-    ax5.set_xlim([0, generator.config.duration])
-    ax5.set_ylim(bottom=-10, top=max(generator.config.peak_rates[:5]) + 3)
+    ax3.set_xlabel('Time (s)', fontsize=14)
+    ax3.set_ylabel('Firing Rate (Hz)', fontsize=14)
+    ax3.legend(fontsize=10, loc='upper right', framealpha=0.95, ncol=2)
+    ax3.grid(alpha=0.3)
+    ax3.set_xlim([0, generator.config.duration])
+    ax3.set_ylim(bottom=-6, top=max(generator.config.peak_rates) + 2)
     
     plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, 'surf_10types_analysis.png'), 
+    plt.savefig(os.path.join(save_dir, 'surf_forecasting_analysis.png'), 
                 dpi=300, bbox_inches='tight')
-    print(f"\nVisualizations saved to '{save_dir}/'")
-    plt.close()
-    
-    # Create additional plot showing ALL 10 types intensity functions
-    fig2, axes = plt.subplots(2, 5, figsize=(30, 12))
-    fig2.suptitle('Individual Firing Rate Functions for All 10 Event Types', 
-                  fontsize=20, fontweight='bold', y=0.995)
-    
-    for type_idx in range(num_types):
-        ax = axes[type_idx // 5, type_idx % 5]
-        true_rate = generator.rate_functions[type_idx](time_grid_fine)
-        ax.plot(time_grid_fine, true_rate, lw=3, 
-               color=spike_colors[type_idx], alpha=0.85)
-        ax.fill_between(time_grid_fine, 0, true_rate, 
-                        color=spike_colors[type_idx], alpha=0.2)
-        
-        # Add sample events for this type
-        type_events = []
-        for sample_seq in real_seqs[:10]:
-            for t, event_type in zip(sample_seq.times, sample_seq.types):
-                if event_type == type_idx + 1:
-                    type_events.append(t)
-        
-        if type_events:
-            y_pos = -1.5
-            ax.scatter(type_events[:30], [y_pos] * len(type_events[:30]),
-                      s=150, c=[spike_colors[type_idx]], marker='|', 
-                      linewidths=3, zorder=5, alpha=0.9)
-        
-        ax.set_title(f'Type {type_idx+1}', fontweight='bold', fontsize=14)
-        ax.set_xlabel('Time (s)', fontsize=11)
-        ax.set_ylabel('Rate (Hz)', fontsize=11)
-        ax.grid(alpha=0.3)
-        ax.set_xlim([0, generator.config.duration])
-        ax.axhline(y=0, color='gray', linestyle='-', linewidth=0.8, alpha=0.5)
-    
-    plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, 'surf_10types_all_rates.png'), 
-                dpi=300, bbox_inches='tight')
-    print(f"Additional rate plots saved to '{save_dir}/'")
+    print(f"\nForecasting visualizations saved to '{save_dir}/'")
     plt.close()
 
 def main():
@@ -626,95 +855,71 @@ def main():
     np.random.seed(42)
     
     config = SpikeDataConfig(
-        num_spike_types=10,
-        num_sequences=2000,
-        duration=15.0,
-        base_rates=[0.5] * 10,
-        peak_rates=[10.0 + i * 1.5 for i in range(10)]  # 10.0, 11.5, 13.0, ..., 23.5 Hz
+        num_spike_types=3,
+        num_sequences=1000,
+        duration=10.0,
+        base_rates=[0.1, 0.1, 0.1],
+        peak_rates=[12.0, 15.0, 18.0],
+        forecast_ratio=0.5
     )
     
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     
-    print("="*70)
-    print("  SURF MODEL - 10 EVENT TYPES")
-    print("="*70)
-    print(f"Configuration:")
-    print(f"  - Event Types: {config.num_spike_types}")
-    print(f"  - Sequences: {config.num_sequences}")
-    print(f"  - Duration: {config.duration}s")
-    print(f"  - Base Rates: {config.base_rates[0]:.1f} Hz (all types)")
-    print(f"  - Peak Rates: {config.peak_rates[0]:.1f} - {config.peak_rates[-1]:.1f} Hz")
-    print("="*70)
+    print("=" * 80)
+    print("SURF MODEL FOR FORECASTING IRREGULAR TIME SERIES")
+    print("=" * 80)
     
-    print("\n--- GENERATING NON-PERIODIC EVENT TRAINS (10 TYPES) ---")
-    generator = OscillatorySpikeGenerator(config)
+    print("\n--- GENERATING MULTI-TYPE SPIKE TRAINS (ALL TYPES PRESENT) ---")
+    generator = MultiTypeSpikeGenerator(config)
     train_seqs, val_seqs, test_seqs = generator.generate_dataset()
     loader = DataLoader(train_seqs, val_seqs, test_seqs)
     
-    print("\n--- INITIALIZING SURF MODEL ---")
+    print("\n--- INITIALIZING SURF MODEL WITH TEMPORAL ENCODING ---")
     model = SurFModel(
         num_event_types=config.num_spike_types,
-        hidden_dim=32,  # Increased for 10 types
-        num_heads=4,
-        num_layers=2,
+        hidden_dim=128,
+        num_heads=8,
+        num_layers=4,
         dropout=0.1,
         max_time=config.duration
     )
     print(f"   Parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+    print(f"   Task: Forecast last {config.forecast_ratio*100:.0f}% of sequences")
+    print(f"   Fixed: Proper absolute temporal encoding across horizon")
 
     print("\n--- TRAINING SURF MODEL ---")
     train_losses, val_losses = train_surf(
         model, loader,
-        num_epochs=150,
-        batch_size=64,
+        num_epochs=2000,
+        batch_size=128,
         lr=5e-4,
         device=device,
-        patience=25
+        patience=30
     )
     
-    print("\n--- GENERATING EVENT SEQUENCES ---")
+    print("\n--- FORECASTING ON TEST SET ---")
     model.eval().to(device)
-    generated_seqs = [
-        model.sample_sequence(max_time=config.duration, max_events=300)
-        for _ in range(min(len(test_seqs), 200))
-    ]
-    generated_seqs = [s for s in generated_seqs if s.length >= 3]
-    print(f"   Generated {len(generated_seqs)} valid sequences.")
-
-    print("\n--- CREATING VISUALIZATIONS ---")
-    if generated_seqs:
-        plot_comprehensive_comparison(
-            test_seqs, generated_seqs,
-            train_losses, val_losses,
-            model, generator,
-            num_types=config.num_spike_types
-        )
     
-    print("\n" + "="*70)
-    print("  TRAINING COMPLETE!")
-    print("="*70)
+    # Evaluate forecasting performance
+    forecast_metrics = evaluate_forecasting_performance(
+        test_seqs, model, forecast_ratio=config.forecast_ratio
+    )
     
-    # Print summary statistics
-    real_stats = extract_statistics(test_seqs)
-    gen_stats = extract_statistics(generated_seqs)
+    print("\n--- CREATING FORECASTING VISUALIZATIONS ---")
+    plot_forecasting_visualization(
+        test_seqs, model, generator,
+        forecast_ratio=config.forecast_ratio,
+        num_types=config.num_spike_types
+    )
     
-    print(f"\nSummary Statistics:")
-    print(f"  Real sequences: {len(test_seqs)}")
-    print(f"  Generated sequences: {len(generated_seqs)}")
-    print(f"  Real mean ISI: {np.mean(real_stats['inter_times']):.3f}s")
-    print(f"  Generated mean ISI: {np.mean(gen_stats['inter_times']):.3f}s")
-    
-    print(f"\n  Event type distribution (Real):")
-    for t in range(1, config.num_spike_types + 1):
-        count = real_stats['type_counts'].get(t, 0)
-        prob = count / len(real_stats['types']) if real_stats['types'] else 0
-        print(f"    Type {t}: {prob:.3f}")
-    
-    print(f"\n  Event type distribution (Generated):")
-    for t in range(1, config.num_spike_types + 1):
-        count = gen_stats['type_counts'].get(t, 0)
-        prob = count / len(gen_stats['types']) if gen_stats['types'] else 0
-        print(f"    Type {t}: {prob:.3f}")
+    print("\n" + "=" * 80)
+    print("FORECASTING EVALUATION COMPLETE")
+    print("=" * 80)
+    print(f"\nForecast Horizon: {config.forecast_ratio*100:.0f}% of sequence duration")
+    if forecast_metrics:
+        print(f"Average Event Count Error: {forecast_metrics['mae_event_count']:.2f}")
+        print(f"Average Timing Error: {forecast_metrics['mae_event_timing']:.4f}s")
+        print(f"Type Classification Accuracy: {forecast_metrics['type_accuracy']:.2%}")
 
 if __name__ == "__main__":
     main()

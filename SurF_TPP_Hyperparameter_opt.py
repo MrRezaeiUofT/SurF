@@ -1,16 +1,6 @@
 #!/usr/bin/env python3
 """
-SurF Hyperparameter Optimization - Clean Implementation
-======================================================
-
-Optimizes only 4 specific hyperparameters for the SurF model:
-- hidden_dim: Model hidden dimension size
-- num_layers: Number of transformer layers  
-- batch_size: Training batch size
-- learning_rate: Learning rate for optimization
-
-All other parameters are fixed to sensible defaults.
-Objective: Minimize average of Time RMSE and Type Error Rate.
+SurF Hyperparameter Optimization - With type_weight as searchable hyperparameter
 """
 
 import os
@@ -33,21 +23,20 @@ import pandas as pd
 
 warnings.filterwarnings('ignore')
 
-# Import SurF model classes - adjust this import based on your file structure
+# Import SurF model classes
 try:
-    from SurF_TPP_Final import EventSequence, TPPDataLoader, SurFTPPModel, UnifiedTrainer
+    from SurF_TPP_Final import TPPDataLoader, SurFTPPModel, UnifiedTrainer
     print("Successfully imported SurF model classes")
 except ImportError as e:
     print(f"Import error: {e}")
-    print("Please ensure your main SurF code is saved as 'surf_model.py'")
-    print("Or adjust the import statement above to match your file structure")
+    print("Please ensure your main SurF code is saved as 'SurF_TPP_Final.py'")
     raise
 
 
 # Fixed hyperparameters (never change during optimization)
 FIXED_PARAMS = {
     'num_heads': 4,
-    'dropout': 0.1, 
+    'dropout': 0.1,
     'weight_decay': 1e-4,
     'use_cosine_scheduler': True,
     'gradient_accumulation_steps': 1,
@@ -58,10 +47,11 @@ FIXED_PARAMS = {
 
 # Search space for optimized parameters
 SEARCH_SPACE = {
-    'hidden_dim': [ 128, 256, 512,1024],
-    'num_layers': [2, 3, 4,5],
-    'batch_size': [16, 32, 64, 128], 
-    'learning_rate': (1e-5, 1e-3)  # log scale range
+    'hidden_dim': [128, 256, 32, 64, 16],
+    'num_layers': [2, 3, 4, 5],
+    'batch_size': [ 64, 128,256], 
+    'learning_rate': [0.001, 0.0001],  # Only these two values
+    'type_weight': (0.1, 3.0)  # Alpha parameter for loss weighting
 }
 
 
@@ -113,24 +103,22 @@ class SurfOptimizer:
             'hidden_dim': trial.suggest_categorical('hidden_dim', SEARCH_SPACE['hidden_dim']),
             'num_layers': trial.suggest_categorical('num_layers', SEARCH_SPACE['num_layers']),
             'batch_size': trial.suggest_categorical('batch_size', SEARCH_SPACE['batch_size']),
-            'learning_rate': trial.suggest_float('learning_rate', 
-                                               SEARCH_SPACE['learning_rate'][0],
-                                               SEARCH_SPACE['learning_rate'][1], 
-                                               log=True)
+            'learning_rate': trial.suggest_categorical('learning_rate', SEARCH_SPACE['learning_rate']),
+            'type_weight': trial.suggest_float('type_weight',
+                                              SEARCH_SPACE['type_weight'][0],
+                                              SEARCH_SPACE['type_weight'][1])
         }
         
         # Ensure hidden_dim is divisible by num_heads for attention mechanism
         if params['hidden_dim'] % FIXED_PARAMS['num_heads'] != 0:
-            # Round to nearest multiple of num_heads
             params['hidden_dim'] = (params['hidden_dim'] // FIXED_PARAMS['num_heads']) * FIXED_PARAMS['num_heads']
-            # Ensure minimum size
             if params['hidden_dim'] < 32:
                 params['hidden_dim'] = 32
         
         return params
     
     def objective(self, trial: optuna.Trial) -> float:
-        """Objective function to minimize (average of Time RMSE and Type Error Rate)"""
+        """Objective function to minimize"""
         try:
             # Get parameters to optimize
             opt_params = self.suggest_parameters(trial)
@@ -139,13 +127,14 @@ class SurfOptimizer:
             print(f"  hidden_dim: {opt_params['hidden_dim']}")
             print(f"  num_layers: {opt_params['num_layers']}")
             print(f"  batch_size: {opt_params['batch_size']}")
-            print(f"  learning_rate: {opt_params['learning_rate']:.2e}")
+            print(f"  learning_rate: {opt_params['learning_rate']:.4f}")
+            print(f"  type_weight: {opt_params['type_weight']:.3f}")
             
             # Create trial directory
             trial_dir = self.results_dir / f"trial_{trial.number}"
             trial_dir.mkdir(exist_ok=True)
             
-            # Create model with fixed architecture parameters
+            # Create model with correct parameters
             model = SurFTPPModel(
                 num_event_types=self.loader.num_event_types,
                 hidden_dim=opt_params['hidden_dim'],
@@ -161,9 +150,9 @@ class SurfOptimizer:
                 'results_dir': str(trial_dir),
                 'device': self.device,
                 'random_seed': self.random_seed,
-                'num_epochs': 30,  # Reduced for optimization speed
+                'num_epochs': 100,
                 'eval_interval': 5,
-                'print_interval': 99999,  # Suppress frequent printing
+                'print_interval': 99999,
                 **opt_params,
                 **FIXED_PARAMS
             }
@@ -179,10 +168,22 @@ class SurfOptimizer:
                 # Train one epoch
                 train_loss = trainer.train_epoch(self.loader, opt_params['batch_size'])
                 
+                # Check if training is producing valid loss
+                if epoch == 0 and (np.isnan(train_loss) or np.isinf(train_loss) or train_loss > 1000):
+                    print(f"    WARNING: Invalid training loss at epoch 0: {train_loss}")
+                    print(f"    This may indicate a problem with the model or data")
+                
                 # Evaluate periodically
                 if epoch % config['eval_interval'] == 0 or epoch == config['num_epochs'] - 1:
                     dev_metrics = trainer.evaluate(self.loader, 'dev', opt_params['batch_size'])
                     dev_loss = dev_metrics['loss']
+                    
+                    # Debug output for first evaluation
+                    if epoch == 0:
+                        print(f"    Epoch 0 - Dev Loss: {dev_loss:.6f}, "
+                              f"Time RMSE: {dev_metrics['time_rmse']:.6f}, "
+                              f"Type Acc: {dev_metrics['type_accuracy']:.6f}, "
+                              f"Predictions: {dev_metrics['num_predictions']}")
                     
                     # Early stopping check
                     if dev_loss < best_dev_loss - FIXED_PARAMS['min_delta']:
@@ -209,13 +210,20 @@ class SurfOptimizer:
             
             # Load best model for final evaluation
             if (trial_dir / "best_model.pth").exists():
-                model.load_state_dict(torch.load(trial_dir / "best_model.pth", map_location=self.device))
+                model.load_state_dict(torch.load(trial_dir / "best_model.pth", 
+                                                map_location=self.device))
             
             # Final test evaluation
             test_metrics = trainer.evaluate(self.loader, 'test', opt_params['batch_size'])
             
-            # Calculate objective score (average of both metrics)
-            objective_score = (test_metrics['time_rmse']+1.2 + test_metrics['type_error_rate']*.8) / 2.0
+            # Check if we got valid test metrics
+            if test_metrics['num_predictions'] == 0:
+                print(f"    ERROR: No predictions made during evaluation!")
+                return float('inf')
+            
+            # Use weighted objective - prioritize time prediction slightly more
+            objective_score = (test_metrics['time_rmse'] * 1.2 + 
+                             test_metrics['type_error_rate'] * 0.8) / 2.0
             
             # Store trial results
             trial_result = {
@@ -227,7 +235,8 @@ class SurfOptimizer:
                     'time_rmse': test_metrics['time_rmse'],
                     'type_error_rate': test_metrics['type_error_rate'],
                     'type_accuracy': test_metrics['type_accuracy'],
-                    'loss': test_metrics['loss']
+                    'loss': test_metrics['loss'],
+                    'num_predictions': test_metrics['num_predictions']
                 },
                 'model_size': sum(p.numel() for p in model.parameters()),
                 'training_epochs': epoch + 1,
@@ -242,14 +251,18 @@ class SurfOptimizer:
             
             print(f"    Completed - Objective: {objective_score:.6f} "
                   f"(RMSE: {test_metrics['time_rmse']:.6f}, "
-                  f"Type Error: {test_metrics['type_error_rate']:.6f})")
+                  f"Type Error: {test_metrics['type_error_rate']:.6f}, "
+                  f"Type Weight: {opt_params['type_weight']:.3f}, "
+                  f"Predictions: {test_metrics['num_predictions']})")
             
             return objective_score
             
         except optuna.TrialPruned:
             raise
         except Exception as e:
-            print(f"    Trial {trial.number} failed: {e}")
+            print(f"    Trial {trial.number} failed with error: {e}")
+            import traceback
+            traceback.print_exc()
             return float('inf')
     
     def run_optimization(self) -> optuna.Study:
@@ -322,7 +335,7 @@ class SurfOptimizer:
                 'optimized_parameters': list(SEARCH_SPACE.keys()),
                 'fixed_parameters': FIXED_PARAMS,
                 'search_space': SEARCH_SPACE,
-                'objective': 'Minimize average of Time RMSE and Type Error Rate'
+                'objective': 'Minimize weighted average: (Time RMSE * 1.2 + Type Error * 0.8) / 2'
             },
             'results': {
                 'total_trials': len(self.trial_results),
@@ -350,6 +363,12 @@ class SurfOptimizer:
                     'std': np.std([r['test_metrics']['type_error_rate'] for r in valid_trials]),
                     'min': np.min([r['test_metrics']['type_error_rate'] for r in valid_trials]),
                     'max': np.max([r['test_metrics']['type_error_rate'] for r in valid_trials])
+                },
+                'type_weight': {
+                    'mean': np.mean([r['optimized_params']['type_weight'] for r in valid_trials]),
+                    'std': np.std([r['optimized_params']['type_weight'] for r in valid_trials]),
+                    'min': np.min([r['optimized_params']['type_weight'] for r in valid_trials]),
+                    'max': np.max([r['optimized_params']['type_weight'] for r in valid_trials])
                 }
             }
         }
@@ -380,12 +399,19 @@ class SurfOptimizer:
         print(f"  hidden_dim: {best_params['hidden_dim']}")
         print(f"  num_layers: {best_params['num_layers']}")
         print(f"  batch_size: {best_params['batch_size']}")
-        print(f"  learning_rate: {best_params['learning_rate']:.2e}")
+        print(f"  learning_rate: {best_params['learning_rate']:.4f}")
+        print(f"  type_weight: {best_params['type_weight']:.3f}")
         
         print(f"\nFIXED PARAMETERS (used in all trials):")
         for key, value in FIXED_PARAMS.items():
-            if key not in ['patience', 'min_delta']:  # Skip internal training params
+            if key not in ['patience', 'min_delta']:
                 print(f"  {key}: {value}")
+        
+        print(f"\nTYPE_WEIGHT STATISTICS:")
+        print(f"  Mean: {summary['statistics']['type_weight']['mean']:.3f}")
+        print(f"  Std: {summary['statistics']['type_weight']['std']:.3f}")
+        print(f"  Min: {summary['statistics']['type_weight']['min']:.3f}")
+        print(f"  Max: {summary['statistics']['type_weight']['max']:.3f}")
     
     def create_plots(self, study: optuna.Study):
         """Create visualization plots"""
@@ -393,6 +419,7 @@ class SurfOptimizer:
             self.plot_optimization_history(study)
             self.plot_parameter_importance(study)
             self.plot_metric_comparison()
+            self.plot_type_weight_analysis()
             print(f"Plots saved to: {self.results_dir}")
         except Exception as e:
             print(f"Error creating plots: {e}")
@@ -401,9 +428,9 @@ class SurfOptimizer:
         """Plot optimization progress"""
         plt.figure(figsize=(12, 5))
         
-        # Get trial data
-        trials = [t for t in study.trials if t.value is not None]
+        trials = [t for t in study.trials if t.value is not None and t.value != float('inf')]
         if not trials:
+            print("No valid trials for plotting")
             return
         
         trial_numbers = [t.number for t in trials]
@@ -423,16 +450,17 @@ class SurfOptimizer:
         
         plt.plot(trial_numbers, best_values, 'r-', linewidth=2, label='Best so far')
         plt.xlabel('Trial Number')
-        plt.ylabel('Objective Value (Avg RMSE + Type Error)')
+        plt.ylabel('Objective Value')
         plt.title('Optimization Progress')
         plt.legend()
         plt.grid(True, alpha=0.3)
         
         # Plot 2: Distribution
         plt.subplot(1, 2, 2)
-        plt.hist(objective_values, bins=min(20, len(objective_values)//2), alpha=0.7)
-        plt.axvline(study.best_value, color='red', linestyle='--', 
-                   label=f'Best: {study.best_value:.4f}')
+        plt.hist(objective_values, bins=min(20, len(objective_values)//2 or 1), alpha=0.7)
+        if study.best_value != float('inf'):
+            plt.axvline(study.best_value, color='red', linestyle='--', 
+                       label=f'Best: {study.best_value:.4f}')
         plt.xlabel('Objective Value')
         plt.ylabel('Frequency')
         plt.title('Distribution of Objective Values')
@@ -462,9 +490,8 @@ class SurfOptimizer:
             y_pos = np.arange(len(params))
             bars = plt.barh(y_pos, values, alpha=0.7)
             
-            # Color bars by importance
             for i, bar in enumerate(bars):
-                bar.set_color(plt.cm.viridis(values[i] / max(values)))
+                bar.set_color(plt.cm.viridis(values[i] / max(values) if max(values) > 0 else 0))
             
             plt.yticks(y_pos, params)
             plt.xlabel('Importance')
@@ -485,7 +512,7 @@ class SurfOptimizer:
             return
         
         valid_results = [r for r in self.trial_results if 'objective_score' in r and 
-                        not np.isnan(r['objective_score'])]
+                        not np.isnan(r['objective_score']) and r['objective_score'] != float('inf')]
         
         if len(valid_results) < 2:
             return
@@ -497,7 +524,7 @@ class SurfOptimizer:
         
         plt.figure(figsize=(15, 10))
         
-        # Plot 1: Time RMSE across trials
+        # Plot 1: Time RMSE
         plt.subplot(2, 2, 1)
         plt.plot(trial_nums, time_rmse, 'bo-', alpha=0.7)
         plt.xlabel('Trial Number')
@@ -505,7 +532,7 @@ class SurfOptimizer:
         plt.title('Time RMSE Across Trials')
         plt.grid(True, alpha=0.3)
         
-        # Plot 2: Type error across trials
+        # Plot 2: Type error
         plt.subplot(2, 2, 2)
         plt.plot(trial_nums, type_error, 'ro-', alpha=0.7)
         plt.xlabel('Trial Number')
@@ -534,76 +561,72 @@ class SurfOptimizer:
         plt.savefig(self.results_dir / f'metric_comparison_{self.dataset_name}.png',
                    dpi=300, bbox_inches='tight')
         plt.close()
-
-
-def test_best_configuration(best_params: Dict[str, Any], dataset_name: str, 
-                           data_dir: str = '../data', num_epochs: int = 50):
-    """Test the best configuration found during optimization"""
-    print(f"\nTesting best configuration on {dataset_name}:")
-    print(f"  hidden_dim: {best_params['hidden_dim']}")
-    print(f"  num_layers: {best_params['num_layers']}")
-    print(f"  batch_size: {best_params['batch_size']}")
-    print(f"  learning_rate: {best_params['learning_rate']:.2e}")
     
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    
-    try:
-        # Load data
-        loader = TPPDataLoader(data_dir, dataset_name, device, 42)
-        loader.load_data()
+    def plot_type_weight_analysis(self):
+        """Plot analysis of type_weight parameter"""
+        if not self.trial_results:
+            return
         
-        # Create model with best parameters
-        model = SurFTPPModel(
-            num_event_types=loader.num_event_types,
-            hidden_dim=best_params['hidden_dim'],
-            num_heads=FIXED_PARAMS['num_heads'],
-            num_layers=best_params['num_layers'],
-            dropout=FIXED_PARAMS['dropout']
-        )
+        valid_results = [r for r in self.trial_results if 'objective_score' in r and 
+                        not np.isnan(r['objective_score']) and r['objective_score'] != float('inf')]
         
-        # Training configuration
-        config = {
-            'data_dir': data_dir,
-            'dataset_name': dataset_name,
-            'device': device,
-            'random_seed': 42,
-            'num_epochs': num_epochs,
-            'eval_interval': 5,
-            'print_interval': 5,
-            **best_params,
-            **FIXED_PARAMS
-        }
+        if len(valid_results) < 2:
+            return
         
-        # Train model
-        trainer = UnifiedTrainer(model, "SurF", device, config)
-        trainer.train(loader, num_epochs, best_params['batch_size'])
+        type_weights = [r['optimized_params']['type_weight'] for r in valid_results]
+        time_rmse = [r['test_metrics']['time_rmse'] for r in valid_results]
+        type_error = [r['test_metrics']['type_error_rate'] for r in valid_results]
+        objectives = [r['objective_score'] for r in valid_results]
         
-        # Final evaluation
-        test_metrics = trainer.evaluate(loader, 'test', best_params['batch_size'])
+        plt.figure(figsize=(15, 5))
         
-        print(f"\nFinal test results:")
-        print(f"  Time RMSE: {test_metrics['time_rmse']:.6f}")
-        print(f"  Type Error Rate: {test_metrics['type_error_rate']:.6f}")
-        print(f"  Type Accuracy: {test_metrics['type_accuracy']:.6f}")
-        print(f"  Objective Score: {(test_metrics['time_rmse'] + test_metrics['type_error_rate'])/2:.6f}")
+        # Plot 1: type_weight vs Time RMSE
+        plt.subplot(1, 3, 1)
+        plt.scatter(type_weights, time_rmse, c=objectives, cmap='viridis', alpha=0.7, s=50)
+        plt.xlabel('Type Weight (α)')
+        plt.ylabel('Time RMSE')
+        plt.title('Type Weight vs Time RMSE')
+        plt.colorbar(label='Objective Score')
+        plt.grid(True, alpha=0.3)
         
-        return test_metrics
+        # Plot 2: type_weight vs Type Error
+        plt.subplot(1, 3, 2)
+        plt.scatter(type_weights, type_error, c=objectives, cmap='viridis', alpha=0.7, s=50)
+        plt.xlabel('Type Weight (α)')
+        plt.ylabel('Type Error Rate')
+        plt.title('Type Weight vs Type Error Rate')
+        plt.colorbar(label='Objective Score')
+        plt.grid(True, alpha=0.3)
         
-    except Exception as e:
-        print(f"Test failed: {e}")
-        return None
+        # Plot 3: type_weight vs Objective
+        plt.subplot(1, 3, 3)
+        plt.scatter(type_weights, objectives, alpha=0.7, s=50, c='blue')
+        plt.xlabel('Type Weight (α)')
+        plt.ylabel('Objective Score')
+        plt.title('Type Weight vs Objective Score')
+        plt.grid(True, alpha=0.3)
+        
+        # Find and mark best trial
+        best_idx = objectives.index(min(objectives))
+        plt.scatter(type_weights[best_idx], objectives[best_idx], 
+                   color='red', s=200, marker='*', label='Best Trial', zorder=5)
+        plt.legend()
+        
+        plt.tight_layout()
+        plt.savefig(self.results_dir / f'type_weight_analysis_{self.dataset_name}.png',
+                   dpi=300, bbox_inches='tight')
+        plt.close()
 
 
-def main():
+def main(dataset):
     """Main optimization function"""
     
-    # Configuration
     config = {
         'data_dir': '../data',
-        'dataset_name': 'retweet',  # Change to your dataset
+        'dataset_name': dataset,
         'results_dir': 'hyperopt_results',
         'n_trials': 20,
-        'timeout': 3600*20,  # 1 hour
+        'timeout': 3600*20,
         'random_seed': 42
     }
     
@@ -614,6 +637,7 @@ def main():
     print(f"Timeout: {config['timeout']}s")
     print(f"Device: {'CUDA' if torch.cuda.is_available() else 'CPU'}")
     print(f"\nOptimizing: {list(SEARCH_SPACE.keys())}")
+    print(f"  Learning rate choices: {SEARCH_SPACE['learning_rate']}")
     print(f"Fixed: {list(FIXED_PARAMS.keys())}")
     print("=" * 50)
     
@@ -624,179 +648,25 @@ def main():
         torch.cuda.manual_seed(config['random_seed'])
     
     try:
-        # Create optimizer
         optimizer = SurfOptimizer(**config)
-        
-        # Load data
         optimizer.load_data()
-        
-        # Run optimization
         study = optimizer.run_optimization()
-        
-        # Print summary
         optimizer.print_summary(study)
-        
-        # Create plots
         optimizer.create_plots(study)
         
         print(f"\nOptimization completed successfully!")
         print(f"Results saved to: {optimizer.results_dir}")
         
-        # Return best parameters for testing
         best_params = study.best_params
         return study, optimizer, best_params
         
     except Exception as e:
         print(f"\nOptimization failed: {e}")
-        print("Check that:")
-        print("  - Data directory path is correct")
-        print("  - Dataset files exist")
-        print("  - SurF model imports work")
+        import traceback
+        traceback.print_exc()
         return None, None, None
 
 
-def run_multiple_datasets(datasets: List[str], base_config: Dict[str, Any]):
-    """Run optimization on multiple datasets"""
-    print(f"\nRunning optimization on multiple datasets: {datasets}")
-    
-    all_results = {}
-    
-    for dataset in datasets:
-        print(f"\n{'='*60}")
-        print(f"OPTIMIZING DATASET: {dataset.upper()}")
-        print(f"{'='*60}")
-        
-        config = base_config.copy()
-        config['dataset_name'] = dataset
-        
-        try:
-            optimizer = SurfOptimizer(**config)
-            optimizer.load_data()
-            study = optimizer.run_optimization()
-            optimizer.print_summary(study)
-            optimizer.create_plots(study)
-            
-            all_results[dataset] = {
-                'study': study,
-                'best_params': study.best_params,
-                'best_value': study.best_value
-            }
-            
-        except Exception as e:
-            print(f"Failed to optimize {dataset}: {e}")
-            all_results[dataset] = {'error': str(e)}
-    
-    # Print comparison
-    print(f"\n{'='*60}")
-    print("MULTI-DATASET COMPARISON")
-    print(f"{'='*60}")
-    print(f"{'Dataset':<15} {'Best Objective':<15} {'Best Params'}")
-    print("-" * 60)
-    
-    for dataset, result in all_results.items():
-        if 'study' in result:
-            params_str = f"h{result['best_params']['hidden_dim']}_l{result['best_params']['num_layers']}_b{result['best_params']['batch_size']}"
-            print(f"{dataset:<15} {result['best_value']:<15.6f} {params_str}")
-        else:
-            print(f"{dataset:<15} {'FAILED':<15} {result.get('error', '')[:30]}")
-    
-    return all_results
-
-
 if __name__ == "__main__":
-    # Run single dataset optimization
-    study, optimizer, best_params = main()
-    
-    if best_params:
-        print(f"\nBest parameters found:")
-        for key, value in best_params.items():
-            if key == 'learning_rate':
-                print(f"  {key}: {value:.2e}")
-            else:
-                print(f"  {key}: {value}")
-        
-        # Optionally test the best configuration with more epochs
-        # Uncomment the line below to run a full test
-        # test_best_configuration(best_params, 'taxi', num_epochs=100)
-    
-    # Uncomment to run on multiple datasets
-    # multi_config = {
-    #     'data_dir': '../data',
-    #     'results_dir': 'hyperopt_results',
-    #     'n_trials': 20,
-    #     'timeout': 1800,  # 30 minutes per dataset
-    #     'random_seed': 42
-    # }
-    # datasets = ['taxi', 'retweet', 'financial']
-    # run_multiple_datasets(datasets, multi_config)
-
-
-"""
-Usage Examples:
-==============
-
-1. Basic usage (optimize single dataset):
-   python surf_hyperopt_final.py
-
-2. Test specific parameters:
-   best_params = {
-       'hidden_dim': 256,
-       'num_layers': 3,
-       'batch_size': 64,
-       'learning_rate': 0.001
-   }
-   test_best_configuration(best_params, 'taxi')
-
-3. Run on multiple datasets:
-   Uncomment the multi-dataset section above
-
-Expected Output Structure:
-=========================
-
-hyperopt_results/
-├── surf_hyperopt_taxi/
-│   ├── trial_0/
-│   │   ├── best_model.pth
-│   │   └── trial_result.json
-│   ├── trial_1/
-│   │   └── ...
-│   ├── optuna_study_taxi.pkl
-│   ├── all_trials_taxi.json
-│   ├── summary_taxi.json
-│   ├── optimization_history_taxi.png
-│   ├── parameter_importance_taxi.png
-│   └── metric_comparison_taxi.png
-└── surf_hyperopt_retweet/
-    └── (similar structure)
-
-Key Features:
-============
-
-✓ Only optimizes 4 specific parameters (hidden_dim, num_layers, batch_size, learning_rate)
-✓ All other parameters are fixed to sensible defaults
-✓ Objective: minimize average of Time RMSE and Type Error Rate
-✓ Automatic early stopping to prevent overfitting
-✓ Comprehensive result tracking and visualization
-✓ Easy to extend to multiple datasets
-✓ Clean separation of optimized vs fixed parameters
-✓ Robust error handling throughout
-
-Configuration:
-=============
-
-Fixed Parameters (never change):
-- num_heads: 4
-- dropout: 0.1
-- weight_decay: 1e-4
-- use_cosine_scheduler: True
-- gradient_accumulation_steps: 1
-
-Optimized Parameters:
-- hidden_dim: [32, 64, 128, 256, 512]
-- num_layers: [1, 2, 3, 4]
-- batch_size: [16, 32, 64, 128]
-- learning_rate: [1e-5, 1e-2] (log scale)
-
-The optimization focuses only on the parameters you specified while keeping
-everything else constant for fair comparison across trials.
-"""
+    for dataset in ['taxi','amazon','stackoverflow','earthquake','taobao','retweet']:
+        main(dataset)
