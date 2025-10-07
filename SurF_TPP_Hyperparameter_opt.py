@@ -51,7 +51,8 @@ SEARCH_SPACE = {
     'num_layers': [2, 3, 4, 5],
     'batch_size': [ 64, 128,256], 
     'learning_rate': [0.001, 0.0001],  # Only these two values
-    'type_weight': (0.1, 3.0)  # Alpha parameter for loss weighting
+    'type_weight': (0.1, 3.0),  # Alpha parameter for loss weighting
+    'loss_type': ['mle', 'matching'] 
 }
 
 
@@ -100,14 +101,15 @@ class SurfOptimizer:
     def suggest_parameters(self, trial: optuna.Trial) -> Dict[str, Any]:
         """Suggest only the parameters we want to optimize"""
         params = {
-            'hidden_dim': trial.suggest_categorical('hidden_dim', SEARCH_SPACE['hidden_dim']),
-            'num_layers': trial.suggest_categorical('num_layers', SEARCH_SPACE['num_layers']),
-            'batch_size': trial.suggest_categorical('batch_size', SEARCH_SPACE['batch_size']),
-            'learning_rate': trial.suggest_categorical('learning_rate', SEARCH_SPACE['learning_rate']),
-            'type_weight': trial.suggest_float('type_weight',
-                                              SEARCH_SPACE['type_weight'][0],
-                                              SEARCH_SPACE['type_weight'][1])
-        }
+        'hidden_dim': trial.suggest_categorical('hidden_dim', SEARCH_SPACE['hidden_dim']),
+        'num_layers': trial.suggest_categorical('num_layers', SEARCH_SPACE['num_layers']),
+        'batch_size': trial.suggest_categorical('batch_size', SEARCH_SPACE['batch_size']),
+        'learning_rate': trial.suggest_categorical('learning_rate', SEARCH_SPACE['learning_rate']),
+        'type_weight': trial.suggest_float('type_weight',
+                                          SEARCH_SPACE['type_weight'][0],
+                                          SEARCH_SPACE['type_weight'][1]),
+        'loss_type': trial.suggest_categorical('loss_type', SEARCH_SPACE['loss_type'])  # <-- ADD THIS LINE
+    }
         
         # Ensure hidden_dim is divisible by num_heads for attention mechanism
         if params['hidden_dim'] % FIXED_PARAMS['num_heads'] != 0:
@@ -625,7 +627,7 @@ def main(dataset):
         'data_dir': '../data',
         'dataset_name': dataset,
         'results_dir': 'hyperopt_results',
-        'n_trials': 20,
+        'n_trials': 30,
         'timeout': 3600*20,
         'random_seed': 42
     }
@@ -668,5 +670,5 @@ def main(dataset):
 
 
 if __name__ == "__main__":
-    for dataset in ['taxi','amazon','stackoverflow','earthquake','taobao','retweet']:
+    for dataset in ['earthquake']:
         main(dataset)

@@ -426,13 +426,91 @@ class SurFModel(nn.Module):
         return intensity, slopes, type_logits, mask
     
     def compute_loss(self, event_times: torch.Tensor, event_types: torch.Tensor,
-                    lengths: torch.Tensor, T_obs: torch.Tensor, alpha_weight: float = 0.5) -> Tuple[torch.Tensor, Dict]:
+                     lengths: torch.Tensor, T_obs: torch.Tensor, 
+                     alpha_weight: float = 0.5, loss_type: str = 'mle') -> Tuple[torch.Tensor, Dict]:
+        """
+        Computes the total loss for the model.
+
+        Args:
+            loss_type (str): The type of survival loss to use. Can be 'mle' or 'matching'.
+        """
         intensity, slopes, type_logits, _ = self.forward(event_times, event_types, lengths)
-        surf_loss = self.compute_surf_loss_linear(intensity, event_times, lengths, T_obs, slopes)
+        
+        if loss_type == 'mle':
+            surf_loss = self.compute_surf_loss_linear(intensity, event_times, lengths, T_obs, slopes)
+        elif loss_type == 'matching':
+            surf_loss = self.compute_intensity_matching_loss(intensity, event_times, lengths, T_obs, slopes)
+        else:
+            raise ValueError(f"Unknown loss_type: '{loss_type}'. Choose 'mle' or 'matching'.")
+
         type_loss = self.compute_type_loss(type_logits, event_types, lengths)
         total_loss = surf_loss + alpha_weight * type_loss
+        
         return total_loss, {'total': total_loss.item(), 'surf': surf_loss.item(), 'type': type_loss.item()}
-    
+    def compute_intensity_matching_loss(self, intensities: torch.Tensor, event_times: torch.Tensor,
+                                        lengths: torch.Tensor, T_obs: torch.Tensor,
+                                        alpha_slopes: torch.Tensor) -> torch.Tensor:
+        """
+        Computes the intensity matching loss based on the time rescaling theorem.
+        L_match = sum_{i=2 to N} tau_i * (lambda_{i-1} + 0.5*alpha_{i-1}*tau_i - 1/tau_i)^2
+                + (T - t_N) * (lambda_N + 0.5*alpha_N*(T-t_N))^2
+        """
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+
+        intensities = intensities.squeeze(-1)
+        alpha_slopes = alpha_slopes.squeeze(-1)
+        
+        # --- 1. Interval Loss Term (for events i=2 to N) ---
+        interval_loss = torch.tensor(0.0, device=device)
+        if max_len > 1:
+            # Get inter-arrival times (tau_i)
+            inter_times = event_times[:, 1:] - event_times[:, :-1]
+            inter_times = inter_times.clamp(min=1e-6)
+
+            # Get intensity and slope from the previous event (lambda_{i-1}, alpha_{i-1})
+            lambda_i_minus_1 = intensities[:, :-1]
+            alpha_i_minus_1 = alpha_slopes[:, :-1]
+
+            # Predicted average intensity over the interval
+            predicted_avg_rate = lambda_i_minus_1 + 0.5 * alpha_i_minus_1 * inter_times
+            
+            # Target average intensity (should be 1 / tau_i)
+            target_rate = 1.0 / inter_times
+            
+            # Weighted squared error: tau_i * (pred_avg_rate - target_rate)^2
+            squared_error = (predicted_avg_rate - target_rate) ** 2
+            weighted_error = inter_times * squared_error
+            
+            # Create a mask to only include valid intervals in each sequence
+            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
+            interval_loss = (weighted_error * interval_mask.float()).sum()
+
+        # --- 2. Survival Loss Term (from last event t_N to observation end T) ---
+        # Get the time, intensity, and slope of the last event in each sequence
+        last_event_idx = (lengths - 1).clamp(min=0)
+        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+
+        # Duration of the survival period
+        survival_time = (T_obs - last_times).clamp(min=0.0)
+        
+        # Predicted average rate in the survival period
+        survival_avg_rate = last_lambdas + 0.5 * last_alphas * survival_time
+        
+        # Weighted squared value: (T - t_N) * (avg_rate)^2
+        # This term penalizes non-zero predicted intensity in the empty period after the last event.
+        survival_loss_term = survival_time * (survival_avg_rate ** 2)
+        survival_loss = survival_loss_term.sum()
+        
+        # --- 3. Combine and Normalize ---
+        total_loss = interval_loss + survival_loss
+        
+        # Normalize by the total number of events for stable training
+        num_events = (torch.arange(max_len, device=device)[None, :] < lengths[:, None]).sum().item()
+        
+        return total_loss / max(num_events, 1)
     @torch.no_grad()
     def forecast_sequence(self, context_seq: EventSequence, forecast_horizon: float, max_events: int = 200) -> EventSequence:
         """FIXED: Forecast with proper temporal awareness"""
@@ -569,7 +647,7 @@ def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batc
             if times is None: continue
             
             optimizer.zero_grad(set_to_none=True)
-            loss, metrics = model.compute_loss(times, types, lengths, T_obs, alpha_weight=2.0)
+            loss, metrics = model.compute_loss(times, types, lengths, T_obs, alpha_weight=2.0, loss_type='matching')
             
             if torch.isnan(loss) or torch.isinf(loss):
                 continue
@@ -591,7 +669,7 @@ def train_surf(model: SurFModel, loader: DataLoader, num_epochs: int = 100, batc
                 batch_idx = list(range(i, min(i + batch_size, len(loader.val_data))))
                 times, types, lengths, T_obs = loader.get_batch(loader.val_data, batch_idx, device)
                 if times is None: continue
-                loss, _ = model.compute_loss(times, types, lengths, T_obs, alpha_weight=0.5)
+                loss, metrics = model.compute_loss(times, types, lengths, T_obs, alpha_weight=2.0, loss_type='matching')
                 if not (torch.isnan(loss) or torch.isinf(loss)):
                     val_loss += loss.item()
                     val_batches += 1
