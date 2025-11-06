@@ -1,0 +1,496 @@
+from model import SurFModel
+import os
+import json
+import time
+import torch
+import hydra
+import torch.nn.functional as F
+from omegaconf import DictConfig, OmegaConf
+import numpy as np
+import torch.optim as optim
+from data import MultiDomainTPPDataLoader, EventSequence
+from tqdm import tqdm
+
+class SurFTrainer():
+    def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict):
+        self.model = model.to(device)
+        self.loader = loader
+        self.config = config
+        self.device = device
+
+        self.results_dir = config['results_dir']
+        os.makedirs(self.results_dir, exist_ok=True)
+        
+        # Enhanced tracking
+        self.training_history = {
+            'pretrain': {
+                'epochs': [],
+                'type_loss': [],
+                'time_loss': [],
+                'forecast_loss': [],
+                'total_loss': [],
+                'learning_rate': [],
+                'time_per_epoch': []
+            },
+            'finetune': {}
+        }
+        
+        self.setup_logging()
+
+    def setup_logging(self):
+        import logging
+        
+        log_dir = os.path.join(self.results_dir, 'logs')
+        os.makedirs(log_dir, exist_ok=True)
+        
+        log_file = os.path.join(log_dir, f'training_{time.strftime("%Y%m%d_%H%M%S")}.log')
+        
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(log_file),
+                logging.StreamHandler()
+            ]
+        )
+
+        config_dict = OmegaConf.to_container(self.config, resolve=True)
+        self.logger = logging.getLogger(__name__)
+        self.logger.info("="*80)
+        self.logger.info("Enhanced Foundation Model Training")
+        self.logger.info("="*80)
+        self.logger.info(f"Configuration: {json.dumps(config_dict, indent=2)}")
+        self.logger.info("="*80)
+        
+        self.metrics_log = os.path.join(log_dir, 'metrics.csv')
+        with open(self.metrics_log, 'w') as f:
+            f.write("phase,domain,epoch,batch,train_loss,surf_loss,recon_loss,dev_loss,"
+                   "dev_accuracy,time_rmse,time_mae,type_accuracy,learning_rate\n")
+            
+
+    def compute_stabilized_mle_loss(self, intensity: torch.Tensor, slopes: torch.Tensor, type_logits: torch.Tensor, event_times: torch.Tensor,
+                                    event_types: torch.Tensor, lengths: torch.Tensor, T_obs: float):
+        """Stabilized MLE loss with better numerical properties"""
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        epsilon = 1e-8
+        
+        intensities = intensity.squeeze(-1).clamp(min=epsilon, max=100.0)
+        alpha_slopes = slopes.squeeze(-1).clamp(min=-100.0, max=100.0)
+        
+        # Integral from 0 to t₁
+        first_times = event_times[:, 0].clamp(min=epsilon)
+        first_lambdas = intensities[:, 0]
+        first_alphas = alpha_slopes[:, 0]
+        
+        first_integral = first_lambdas * first_times + 0.5 * first_alphas * (first_times ** 2)
+        first_mask = (lengths > 0).float()
+        total_integral = (first_integral * first_mask).sum()
+        
+        # Intervals
+        if max_len > 1:
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            
+            lambda_i_minus_1 = intensities[:, :-1]
+            alpha_i_minus_1 = alpha_slopes[:, :-1]
+            
+            linear_integral = lambda_i_minus_1 * inter_times
+            quadratic_integral = 0.5 * alpha_i_minus_1 * (inter_times ** 2)
+            integral_term = linear_integral + quadratic_integral
+            
+            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
+            total_integral = total_integral + (integral_term * interval_mask.float()).sum()
+        
+        # Survival
+        last_event_idx = (lengths - 1).clamp(min=0)
+        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        
+        survival_time = (T_obs - last_times).clamp(min=0.0)
+        survival_linear = last_lambdas * survival_time
+        survival_quadratic = 0.5 * last_alphas * (survival_time ** 2)
+        survival_term = (survival_linear + survival_quadratic).sum()
+        
+        # Log-likelihood
+        event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
+        log_likelihood = (torch.log(intensities + epsilon) * event_mask.float()).sum()
+        
+        num_events = event_mask.sum().item()
+        time_nll = (total_integral + survival_term - log_likelihood) / max(num_events, 1)
+        
+        return time_nll
+
+    def compute_stabilized_matching_loss(self, intensity: torch.Tensor, slopes: torch.Tensor, type_logits: torch.Tensor, event_times: torch.Tensor,
+                                    event_types: torch.Tensor, lengths: torch.Tensor, T_obs: float):
+        """
+        Stabilized matching loss with direct integrated intensity formulation.
+        L = sum (Δz_i - 1)^2 + (Δz_survival)^2
+        where Δz_i = λ_{i-1}*τ_i + 0.5*α_{i-1}*τ_i^2
+        """
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        epsilon = 1e-6
+        
+        # Clamp intensities and slopes for numerical stability
+        intensities = intensity.squeeze(-1).clamp(min=epsilon, max=100.0)
+        alpha_slopes = slopes.squeeze(-1).clamp(min=-5.0, max=5.0)
+        
+        # --- 1. Interval Loss (for i=2 to N) ---
+        interval_loss = torch.tensor(0.0, device=device)
+        if max_len > 1:
+            # Compute inter-arrival times
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            
+            # Get intensity and slope from previous event
+            lambda_i_minus_1 = intensities[:, :-1]
+            alpha_i_minus_1 = alpha_slopes[:, :-1]
+            
+            # Compute integrated intensity: Δz_i = λ_{i-1}*τ_i + 0.5*α_{i-1}*τ_i²
+            integrated_intensity = lambda_i_minus_1 * inter_times + 0.5 * alpha_i_minus_1 * inter_times**2
+            
+            # Direct squared error: (Δz_i - 1)²
+            # Target is 1 because Δz_i should be exponential(1) with E[Δz_i] = 1
+            squared_error = (integrated_intensity - 1.0) ** 2
+            
+            # Mask for valid intervals
+            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
+            interval_loss = (squared_error * interval_mask.float()).sum()
+        
+        # --- 2. Survival Loss (from t_N to T) ---
+        last_event_idx = (lengths - 1).clamp(min=0)
+        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        
+        # Compute survival period duration
+        survival_time = (T_obs - last_times).clamp(min=0.0)
+        
+        # Compute integrated intensity in survival period: Δz_surv = λ_N*(T-t_N) + 0.5*α_N*(T-t_N)²
+        survival_integrated_intensity = last_lambdas * survival_time + 0.5 * last_alphas * survival_time**2
+        
+        # Loss: (Δz_surv)² (target is 0 since no events should occur)
+        survival_loss = (survival_integrated_intensity ** 2).sum()
+        
+        # --- 3. Combine and Normalize ---
+        # Normalize time loss by number of intervals
+        num_intervals = (lengths - 1).clamp(min=0).sum().item() + batch_size  # inter-event + survival
+        time_loss = (interval_loss + survival_loss) / max(num_intervals, 1)
+
+        return time_loss
+    
+    def compute_type_loss(self, type_outputs: torch.Tensor, true_types: torch.Tensor, all_type_embeddings: torch.Tensor) -> torch.Tensor:
+        """
+        Compute type prediction loss   
+        Args:
+            type_outputs: Tensor of shape (batch_size, max_len, type_embedding_dim)
+            true_types: Tensor of shape (batch_size, max_len) with true type indices
+            all_type_embeddings: Tensor of shape (num_types, type_embedding_dim)
+            lengths: Tensor of shape (batch_size,) with actual sequence lengths     
+        """
+        batch_size, max_len, _ = type_outputs.shape
+        num_types = all_type_embeddings.size(0)
+        
+        # compute dot product between outputs and all_type_embeddings for every combination
+        type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1)) # (batch_size, max_len, num_types)
+
+        type_loss = F.cross_entropy(type_logits.reshape(-1, num_types), true_types.reshape(-1), ignore_index=-1)
+        # type_loss = type_loss.view(batch_size, max_len)
+
+        return type_loss
+
+    def compute_matching_forecasting_loss_old(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        epsilon = 1e-8
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        
+        slopes = (lambdas[:, 1:] - lambdas[:, :-1]) / (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+
+        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)[:, :-1]  # (batch_size, max_len)
+
+        u = torch.rand(lambdas.shape).to(device)
+        z = -torch.log(u).to(device)
+
+        slopes_mask = (slopes < 1e-6).bool()
+        slopes = torch.where(slopes_mask, torch.tensor(1e-6, device=device), slopes)
+
+        discriminant = lambdas ** 2 + 2 * slopes * z
+
+        discriminant_mask = (discriminant < 0).bool()
+        discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
+
+        inter_times = (-lambdas + torch.sqrt(discriminant)) / slopes
+        inter_times = torch.where(inter_times < 0 | discriminant_mask | slopes_mask, z / lambdas, inter_times)
+
+        inter_times = torch.clamp(inter_times, 1e-6, None)
+
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+        
+        time_loss = F.mse_loss(pred_times * mask[:, :-1], event_times[:, 1:] * mask[:, :-1], reduction='sum') / torch.sum(mask[:, :-1])
+
+        return time_loss
+    
+    def compute_matching_forecasting_loss(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        epsilon = 1e-8
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        
+        slopes = (lambdas[:, 1:] - lambdas[:, :-1]) / (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+
+        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)[:, :-1]  # (batch_size, max_len)
+
+        u = torch.rand(lambdas.shape).to(device)
+        z = -torch.log(u).to(device)
+
+        slopes_mask = (slopes < 1e-6).bool()
+        slopes = torch.where(slopes_mask, torch.tensor(1e-6, device=device), slopes)
+
+        discriminant = (lambdas + slopes * event_times[:, :-1])**2 - 2 * z * slopes
+
+        discriminant_mask = (discriminant < 0).bool()
+        discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
+
+        inter_times = (-(lambdas + slopes * event_times[:, :-1]) + torch.sqrt(discriminant)) / slopes
+        inter_times = torch.where(inter_times < 0 | discriminant_mask | slopes_mask, z / lambdas, inter_times)
+
+        inter_times = torch.clamp(inter_times, 1e-6, None)
+
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+        
+        time_loss = F.mse_loss(pred_times * mask[:, :-1], event_times[:, 1:] * mask[:, :-1], reduction='sum') / torch.sum(mask[:, :-1])
+
+        return time_loss
+    
+    def compute_mle_forecasting_loss(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        epsilon = 1e-8
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        
+        inter_times = 1.0 / lambdas.clamp(min=epsilon)  # (batch_size, max_len, 1)
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+
+        time_loss = F.mse_loss(pred_times * mask[:, :-1], event_times[:, 1:] * mask[:, :-1], reduction='sum') / torch.sum(mask[:, :-1])
+
+        return time_loss
+    
+    def pretrain_epoch(self, batch_size: int, mask_prob: float = 0.15):
+        """Pre-training epoch"""
+        self.model.train()
+        
+        combined_data = self.loader.get_combined_data('train')
+        indices = np.random.permutation(len(combined_data))
+        
+        total_time_loss = 0.0
+        total_type_loss = 0.0
+        total_forecast_loss = 0.0
+        total_combined_loss = 0.0
+        num_batches = 0
+        
+        loss_type = self.config.get('loss_type', 'mle')
+
+        # create causal mask
+        causal_mask = torch.triu(torch.ones((self.loader.max_seq_length +1, self.loader.max_seq_length +1), device=self.device), diagonal=1).bool()
+
+        pbar = tqdm(range(0, len(combined_data), batch_size), desc="Pre-training Batches") 
+        for i in pbar:
+            batch_indices = indices[i:i+batch_size]
+            
+            batch_data = self.loader.create_masked_batch(
+                combined_data, batch_indices, self.device, mask_prob
+            )
+            
+            if batch_data is None:
+                continue
+
+            event_times, inter_event_times, event_types, lengths, T_obs, domain_ids, mask_positions, eos_mask_positions = batch_data
+            
+            event_times = event_times.to(self.device)
+            inter_event_times = inter_event_times.to(self.device)
+            event_types = event_types.to(self.device)
+            domain_ids = domain_ids.to(self.device)
+            lengths = lengths.to(self.device)
+            T_obs = T_obs.to(self.device)
+            mask_positions = mask_positions.to(self.device)
+            eos_mask_positions = eos_mask_positions.to(self.device)
+
+            self.optimizer.zero_grad(set_to_none=True)
+            
+            # Forward
+            type_logits, intensity = self.model(
+                event_times.unsqueeze(-1), inter_event_times.unsqueeze(-1), event_types, causal_mask, mask_positions, eos_mask_positions
+            )
+            intensity = intensity.squeeze(-1)
+            slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=1e-8)
+            slopes = torch.cat([intensity[:, :1]*0.0, slopes], dim=1)
+            # Compute losses
+            if loss_type == 'matching':
+                time_loss = self.compute_stabilized_matching_loss(
+                    intensity[:, :-1], slopes, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
+                )
+            else:
+                time_loss = self.compute_stabilized_mle_loss(
+                    intensity[:, :-1], slopes, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
+                )
+            
+            # recon_loss = self.compute_masked_reconstruction_loss(
+            #     recon_outputs, event_times, event_types, mask_positions
+            # )
+
+            type_loss = self.compute_type_loss(
+                type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight
+            )
+
+            if loss_type == 'matching':
+                forecast_loss = self.compute_matching_forecasting_loss(
+                    intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+                )
+            else:
+                forecast_loss = torch.tensor(0).to(self.device)
+            
+            forecast_weight = self.config.get('forecast_loss_weight', 1.0)
+            type_weight = self.config.get('type_loss_weight', 1.0)
+            total_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss
+            # Check for NaN
+            if torch.isnan(total_loss) or torch.isinf(total_loss):
+                self.logger.warning(f"NaN/Inf loss detected in batch {num_batches}, skipping")
+                continue
+            
+            # Backward
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            self.optimizer.step()
+
+            total_time_loss += time_loss.item()
+            total_type_loss += type_loss.item()
+            total_forecast_loss += forecast_loss.item()
+            total_combined_loss += total_loss.item()
+            num_batches += 1
+
+            tqdm.set_postfix(pbar, {
+                'train_loss': total_loss.item(),
+                'time_loss': time_loss.item(),
+                'type_loss': type_loss.item(),
+                'forecast_loss': forecast_loss.item(),
+            })
+            
+            # Log batch metrics
+            if num_batches % 50 == 0:
+                self.log_metrics('pretrain', 'all_domains', -1, num_batches, {
+                    'train_loss': total_loss.item(),
+                    'time_loss': time_loss.item(),
+                    'type_loss': type_loss.item(),
+                    'forecast_loss': forecast_loss.item(),
+                    'learning_rate': self.optimizer.param_groups[0]['lr']
+                })
+
+        avg_time = total_time_loss / max(num_batches, 1)
+        avg_type = total_type_loss / max(num_batches, 1)
+        avg_forecast = total_forecast_loss / max(num_batches, 1)
+        avg_total = total_combined_loss / max(num_batches, 1)
+
+        return avg_time, avg_type, avg_forecast, avg_total
+
+    
+    def pretrain(self, num_epochs: int, batch_size: int, learning_rate: float):
+        """Multi-domain pre-training with detailed tracking"""
+        self.logger.info("\n" + "="*80)
+        self.logger.info("PHASE 1: MULTI-DOMAIN PRE-TRAINING")
+        self.logger.info("="*80)
+        
+        # self.model.unfreeze_all()
+        self.optimizer = optim.AdamW(
+            self.model.parameters(), 
+            lr=learning_rate,
+            weight_decay=self.config.get('weight_decay', 1e-4)
+        )
+        
+        self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            self.optimizer, T_0=10, T_mult=2
+        )
+        
+        best_loss = float('inf')
+        
+        for epoch in range(num_epochs):
+            epoch_start = time.time()
+            
+            time_loss, type_loss, forecast_loss, total_loss = self.pretrain_epoch(batch_size, self.config.get('mask_prob', 0.15))
+            
+            self.scheduler.step()
+            epoch_time = time.time() - epoch_start
+            
+            # Track history
+            self.training_history['pretrain']['epochs'].append(epoch)
+            self.training_history['pretrain']['time_loss'].append(time_loss)
+            self.training_history['pretrain']['type_loss'].append(type_loss)
+            self.training_history['pretrain']['forecast_loss'].append(forecast_loss)
+            self.training_history['pretrain']['total_loss'].append(total_loss)
+            self.training_history['pretrain']['learning_rate'].append(self.optimizer.param_groups[0]['lr'])
+            self.training_history['pretrain']['time_per_epoch'].append(epoch_time)
+
+            # Log metrics
+            self.log_metrics('pretrain', 'all_domains', epoch, -1, {
+                'train_loss': total_loss,
+                'time_loss': time_loss,
+                'type_loss': type_loss,
+                'forecast_loss': forecast_loss,
+                'learning_rate': self.optimizer.param_groups[0]['lr']
+            })
+            
+            if total_loss < best_loss:
+                best_loss = total_loss
+                torch.save(self.model.state_dict(),
+                          os.path.join(self.results_dir, 'pretrained_foundation.pth'))
+                self.logger.info(f"  → Epoch {epoch}: New best (loss: {best_loss:.6f})")
+            
+            # if epoch % 5 == 0:
+            self.logger.info(
+                f"Epoch {epoch:3d}/{num_epochs} | "
+                f"Time: {time_loss:.6f} | Type: {type_loss:.6f} | Forecast: {forecast_loss:.6f} | "
+                f"Total: {total_loss:.6f} | Time: {epoch_time:.2f}s | "
+                f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
+            )
+        
+        self.logger.info(f"\nPre-training completed. Best loss: {best_loss:.6f}")
+        
+        # Save history
+        with open(os.path.join(self.results_dir, 'pretrain_history.json'), 'w') as f:
+            json.dump(self.training_history['pretrain'], f, indent=2)
+        
+        return self.training_history['pretrain']
+    
+
+    def log_metrics(self, phase: str, domain: str, epoch: int, batch: int, metrics: dict):
+        """Log metrics to CSV"""
+        with open(self.metrics_log, 'a') as f:
+            f.write(f"{phase},{domain},{epoch},{batch},"
+                   f"{metrics.get('train_loss', 'N/A')},"
+                   f"{metrics.get('time_loss', 'N/A')},"
+                   f"{metrics.get('type_loss', 'N/A')},"
+                   f"{metrics.get('forecast_loss', 'N/A')},"
+                   f"{metrics.get('dev_loss', 'N/A')},"
+                   f"{metrics.get('dev_accuracy', 'N/A')},"
+                   f"{metrics.get('time_rmse', 'N/A')},"
+                   f"{metrics.get('time_mae', 'N/A')},"
+                   f"{metrics.get('type_accuracy', 'N/A')},"
+                   f"{metrics.get('learning_rate', 'N/A')}\n")
