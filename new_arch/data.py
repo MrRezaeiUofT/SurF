@@ -175,7 +175,7 @@ class MultiDomainTPPDataLoader:
     def get_domain_data(self, domain_name: str, split: str = 'train'):
         return self.domain_data[domain_name][split]
     
-    def create_masked_batch(self, sequences, indices, device, mask_prob: float = 0.15):
+    def create_masked_batch(self, sequences: List[EventSequence], indices: List[int], device: str, mask_prob: float = 0.15):
         batch_sequences = [sequences[i] for i in indices if sequences[i].length > 1]
         
         if not batch_sequences:
@@ -216,31 +216,37 @@ class MultiDomainTPPDataLoader:
 
         return event_times, inter_event_times, event_types, lengths, T_obs, domain_ids, mask_positions, eos_mask_positions
 
-    # def get_batch(self, sequences, indices, device):
-    #     batch_sequences = [sequences[i] for i in indices if sequences[i].length > 1]
+    def get_batch(self, sequences, indices, device):
+        batch_sequences = [sequences[i] for i in indices if sequences[i].length > 1]
         
-    #     if not batch_sequences:
-    #         return None
+        if not batch_sequences:
+            return None
         
-    #     batch_size = len(batch_sequences)
-    #     max_len = max(seq.length for seq in batch_sequences)
+        batch_size = len(batch_sequences)
+        max_len = self.max_seq_length + 1
         
-    #     event_times = torch.zeros(batch_size, max_len, device=device, dtype=torch.float32)
-    #     event_types = torch.zeros(batch_size, max_len, device=device, dtype=torch.long)
-    #     lengths = torch.zeros(batch_size, device=device, dtype=torch.long)
-    #     T_obs = torch.zeros(batch_size, device=device, dtype=torch.float32)
-    #     domain_ids = torch.zeros(batch_size, device=device, dtype=torch.long)
+        event_times = torch.zeros(batch_size, max_len, device=device, dtype=torch.float32)
+        inter_event_times = torch.zeros(batch_size, max_len, device=device, dtype=torch.float32)
+        event_types = torch.zeros(batch_size, max_len, device=device, dtype=torch.long)
+        lengths = torch.zeros(batch_size, device=device, dtype=torch.long)
+        T_obs = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        domain_ids = torch.zeros(batch_size, device=device, dtype=torch.long)
+        eos_mask_positions = torch.zeros(batch_size, max_len, device=device, dtype=torch.float32)
         
-    #     for i, seq in enumerate(batch_sequences):
-    #         seq_len = seq.length
-    #         lengths[i] = seq_len
-    #         T_obs[i] = seq.T
-    #         domain_ids[i] = self.domains[seq.domain]
+        for i, seq in enumerate(batch_sequences):
+            seq_len = seq.length
+            lengths[i] = seq_len
+            T_obs[i] = seq.T
+            domain_ids[i] = self.domains[seq.domain]
             
-    #         times_tensor = torch.tensor(seq.times, dtype=torch.float32)
-    #         types_tensor = torch.tensor(seq.types, dtype=torch.long)
+            times_tensor = torch.tensor(seq.times, dtype=torch.float32)
+            types_tensor = torch.tensor(seq.types, dtype=torch.long)
             
-    #         event_times[i, :seq_len] = times_tensor.to(device)
-    #         event_types[i, :seq_len] = types_tensor.to(device)
-        
-    #     return event_times, event_types, lengths, T_obs, domain_ids
+            event_times[i, 1:seq_len + 1] = times_tensor.to(device)
+            inter_event_times[i, 1:seq_len + 1] = torch.tensor(seq.inter_times, dtype=torch.float32).to(device)
+            event_types[i, 1:seq_len + 1] = types_tensor.to(device) + self.starting_type_index_per_domain[seq.domain]
+
+            if seq_len > 1:
+                eos_mask_positions[i, seq_len+1:] = 1.0
+
+        return event_times, inter_event_times, event_types, lengths, T_obs, domain_ids, eos_mask_positions

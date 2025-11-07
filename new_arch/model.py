@@ -112,8 +112,7 @@ class SurFModel(nn.Module):
                 inter_time_seq: torch.Tensor,
                 type_seq: torch.Tensor, 
                 causal_mask: Optional[torch.Tensor] = None,
-                attention_mask: Optional[torch.Tensor] = None,
-                eos_mask: Optional[torch.Tensor] = None
+                src_key_padding_mask: Optional[torch.Tensor] = None,
                ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Forward pass of the SurFModel.
@@ -153,7 +152,8 @@ class SurFModel(nn.Module):
                                                                                         # where d_model = type_embedding_dim + time_embedding_dim + d_time
 
         # Transformer encoding
-        x = self.transformer_encoder(history_input, src_key_padding_mask=attention_mask * eos_mask, mask=causal_mask) # (batch_size, seq_len, d_model)
+
+        x = self.transformer_encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask) # (batch_size, seq_len, d_model)
 
         # Type prediction
         type_logits = self.type_net(x) # (batch_size, seq_len, type_embedding_dim)
@@ -168,70 +168,6 @@ class SurFModel(nn.Module):
         for param in self.parameters():
             param.requires_grad = True
 
-    def finetune_epoch(self, domain_name: str, batch_size: int):
-        """Fine-tuning epoch"""
-        self.model.train()
-        
-        domain_data = self.loader.get_domain_data(domain_name, 'train')
-        indices = np.random.permutation(len(domain_data))
-        
-        total_loss = 0.0
-        total_time_loss = 0.0
-        total_type_loss = 0.0
-        num_batches = 0
-        
-        loss_type = self.config.get('loss_type', 'mle')
-        
-        for i in range(0, len(domain_data), batch_size):
-            batch_indices = indices[i:i+batch_size]
-            
-            batch_data = self.loader.get_batch(domain_data, batch_indices, self.device)
-            
-            if batch_data is None:
-                continue
-            
-            event_times, event_types, lengths, T_obs, domain_ids = batch_data
-            
-            self.optimizer.zero_grad(set_to_none=True)
-            
-            # Forward
-            intensity, slopes, type_logits, padding_mask = self.model(
-                event_times, event_types, lengths, domain_ids
-            )
-            
-            # Compute loss
-            if loss_type == 'matching':
-                loss, time_loss, type_loss = self.compute_stabilized_matching_loss(
-                    intensity, slopes, type_logits, event_times, event_types, lengths, T_obs
-                )
-            else:
-                loss, time_loss, type_loss = self.compute_stabilized_mle_loss(
-                    intensity, slopes, type_logits, event_times, event_types, lengths, T_obs
-                )
-            
-            if torch.isnan(loss) or torch.isinf(loss):
-                self.logger.warning(f"NaN/Inf loss in fine-tuning batch {num_batches}, skipping")
-                continue
-            
-            # Backward
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
-            
-            total_loss += loss.item()
-            total_time_loss += time_loss.item()
-            total_type_loss += type_loss.item()
-            num_batches += 1
-            
-            # Log batch metrics
-            if num_batches % 20 == 0:
-                self.log_metrics('finetune', domain_name, -1, num_batches, {
-                    'train_loss': loss.item(),
-                    'surf_loss': time_loss.item(),
-                    'learning_rate': self.optimizer.param_groups[0]['lr']
-                })
-        
-        return total_loss / max(num_batches, 1)
     
 
     # @torch.no_grad()

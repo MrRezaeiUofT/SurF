@@ -51,66 +51,65 @@ def run_enhanced_experiment(config: DictConfig):
     # Evaluate baseline
 
     #################### UNCOMMENT TO ENABLE EVALUATION FINE-TUNING EXPERIMENTS ####################
-    # pretrain_baseline_results = {}
-    # pretrain_path = os.path.join(config['results_dir'], 'pretrained_foundation.pth')
+    pretrain_baseline_results = {}
+    pretrain_path = os.path.join(config['results_dir'], 'pretrained_foundation.pth')
     
-    # if os.path.exists(pretrain_path):
-    #     model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))
+    if os.path.exists(pretrain_path):
+        model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))
         
-    #     print("\n" + "="*80)
-    #     print("BASELINE EVALUATION (Pre-trained Only)")
-    #     print("="*80)
+        print("\n" + "="*80)
+        print("BASELINE EVALUATION (Pre-trained Only)")
+        print("="*80)
         
-    #     for domain_name in loaded_domains:
-    #         baseline = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
-    #         pretrain_baseline_results[domain_name] = baseline
-    #         print(f"{domain_name:>15}: RMSE={baseline['time_rmse']:.6f}, "
-    #               f"MAE={baseline['time_mae']:.6f}, Acc={baseline['type_accuracy']:.4f}")
+        for domain_name in loaded_domains:
+            baseline = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
+            pretrain_baseline_results[domain_name] = baseline
+            print(f"{domain_name:>15}: RMSE={baseline['time_rmse']:.6f}, "
+                  f"SurF Loss={baseline['surf_loss']:.6f}, Acc={baseline['type_accuracy']:.4f}")
     
-    # # Fine-tune on each domain
-    # all_results = {}
+    # Fine-tune on each domain
+    all_results = {}
     
-    # for domain_name in loaded_domains:
-    #     # Fine-tune
-    #     trainer.finetune_on_domain(
-    #         domain_name,
-    #         config['finetune_epochs'],
-    #         config['batch_size'],
-    #         config['finetune_lr'],
-    #         config['freeze_foundation']
-    #     )
+    for domain_name in loaded_domains:
+        # Fine-tune
+        trainer.finetune_on_domain(
+            domain_name,
+            config['finetune_epochs'],
+            config['batch_size'],
+            config['finetune_lr'],
+        )
         
-    #     # Load best and test
-    #     finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
-    #     if os.path.exists(finetuned_path):
-    #         model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
+        # Load best and test
+        finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
+        if os.path.exists(finetuned_path):
+            model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
         
-    #     test_metrics = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
+        test_metrics = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
         
-    #     # Calculate improvement
-    #     if domain_name in pretrain_baseline_results:
-    #         baseline = pretrain_baseline_results[domain_name]
-    #         rmse_imp = ((baseline['time_rmse'] - test_metrics['time_rmse']) / baseline['time_rmse']) * 100
-    #         acc_imp = ((test_metrics['type_accuracy'] - baseline['type_accuracy']) / baseline['type_accuracy']) * 100
+        # Calculate improvement
+        if domain_name in pretrain_baseline_results:
+            baseline = pretrain_baseline_results[domain_name]
+            rmse_imp = ((baseline['time_rmse'] - test_metrics['time_rmse']) / baseline['time_rmse']) * 100
+            acc_imp = ((test_metrics['type_accuracy'] - baseline['type_accuracy']) / baseline['type_accuracy']) * 100
             
-    #         print(f"\n{domain_name.upper()} RESULTS:")
-    #         print(f"  Baseline RMSE: {baseline['time_rmse']:.6f} → Fine-tuned: {test_metrics['time_rmse']:.6f} ({rmse_imp:+.2f}%)")
-    #         print(f"  Baseline Acc:  {baseline['type_accuracy']:.4f} → Fine-tuned: {test_metrics['type_accuracy']:.4f} ({acc_imp:+.2f}%)")
+            print(f"\n{domain_name.upper()} RESULTS:")
+            print(f"  Baseline RMSE: {baseline['time_rmse']:.6f} → Fine-tuned: {test_metrics['time_rmse']:.6f} ({rmse_imp:+.2f}%)")
+            print(f"  Baseline Acc:  {baseline['type_accuracy']:.4f} → Fine-tuned: {test_metrics['type_accuracy']:.4f} ({acc_imp:+.2f}%)")
         
-    #     all_results[domain_name] = {
-    #         'baseline_metrics': pretrain_baseline_results.get(domain_name, {}),
-    #         'finetune_history': trainer.training_history['finetune'][domain_name],
-    #         'test_metrics': test_metrics
-    #     }
+        all_results[domain_name] = {
+            'baseline_metrics': pretrain_baseline_results.get(domain_name, {}),
+            'finetune_history': trainer.training_history['finetune'][domain_name],
+            'test_metrics': test_metrics
+        }
     
-    # # Save results
-    # results_file = os.path.join(config['results_dir'], 'enhanced_results.json')
-    # with open(results_file, 'w') as f:
-    #     json.dump(all_results, f, indent=2, default=str)
+    # Save results
+    results_file = os.path.join(config['results_dir'], 'enhanced_results.json')
+    with open(results_file, 'w') as f:
+        json.dump(all_results, f, indent=2, default=str)
     
-    # print(f"\n✓ Results saved to: {results_file}")
+    print(f"\n✓ Results saved to: {results_file}")
     
-    # return all_results
+    return all_results
     #################### UNCOMMENT TO ENABLE EVALUATION FINE-TUNING EXPERIMENTS ####################
 
 @hydra.main(config_path="./", config_name="config")

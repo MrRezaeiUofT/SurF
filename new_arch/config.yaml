@@ -15,11 +15,11 @@ transformer_layers: 4
 transformer_heads: 8
 dropout: 0.1
 
-pretrain_epochs: 50
+pretrain_epochs: 2
 pretrain_lr: 0.001
-finetune_epochs: 30
+finetune_epochs: 2
 finetune_lr: 0.0005
-freeze_foundation: true
+freeze_foundation: false
 loss_type: mle  # options: mle, matching
 
 batch_size: 128
