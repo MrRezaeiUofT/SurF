@@ -167,7 +167,13 @@ class SurFTrainer():
         
         num_events = event_mask.sum().item()
         time_nll = (total_integral + survival_term - log_likelihood) / max(num_events, 1)
-        
+
+        # print("Total Integral:", total_integral.item())
+        # print("Survival Term:", survival_term.item())
+        # print("Log Likelihood:", log_likelihood.item())
+        # print("Negative Log Likelihood:", time_nll.item())
+        # print("-"*50 + "\n")
+
         return time_nll
 
     def compute_stabilized_matching_loss_exp(self, intensity: torch.Tensor, betas: torch.Tensor, type_logits: torch.Tensor, event_times: torch.Tensor, lengths: torch.Tensor, T_obs: float):
@@ -177,6 +183,8 @@ class SurFTrainer():
         L = sum (Δz_i - 1)^2 + (Δz_survival)^2
         where Δz_i = (λ_{i-1}/β_{i-1}) * (1 - exp(β_{i-1} * τ_i))
         """
+        # TODO: use logsum properties if you have exp in both numerator and denominator, and of them is a summation
+        # TODO: remove hardcoded numbers and add it in config
         batch_size, max_len = event_times.shape
         device = event_times.device
         epsilon = 1e-6
@@ -318,7 +326,7 @@ class SurFTrainer():
             event_times: Tensor of shape (batch_size, max_len) with true event times
             mask: Tensor of shape (batch_size, max_len) indicating valid events
         """
-        epsilon = 1e-8
+        epsilon = 1e-4
         batch_size, max_len = event_times.shape
         device = event_times.device
         
@@ -329,7 +337,7 @@ class SurFTrainer():
         u = torch.rand(lambdas.shape).to(device)
         z = -torch.log(u).to(device)
 
-        slopes_mask = (slopes < 1e-6).bool()
+        slopes_mask = (torch.abs(slopes) < epsilon).bool()
         slopes = torch.where(slopes_mask, torch.tensor(1e-6, device=device), slopes)
 
         discriminant = (lambdas + slopes * event_times[:, :-1])**2 - 2 * z * slopes
@@ -340,7 +348,7 @@ class SurFTrainer():
         inter_times = (-(lambdas + slopes * event_times[:, :-1]) + torch.sqrt(discriminant)) / slopes
         inter_times = torch.where(inter_times < 0 | discriminant_mask | slopes_mask, z / lambdas, inter_times)
 
-        inter_times = torch.clamp(inter_times, 1e-6, None)
+        inter_times = torch.clamp(inter_times, epsilon, None)
 
         pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
         
@@ -362,6 +370,7 @@ class SurFTrainer():
     #     z = -torch.log(u).to(device)
     #     betas_mask = (betas.abs() < 1e-6).bool()
 
+
     def compute_mle_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
         """
         Compute forecasting loss using negative log-likelihood for exponential distribution
@@ -370,7 +379,73 @@ class SurFTrainer():
             event_times: Tensor of shape (batch_size, max_len) with true event times
             mask: Tensor of shape (batch_size, max_len) indicating valid events
         """
-        epsilon = 1e-8
+        epsilon = 1e-4
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+        
+        slopes = (lambdas[:, 1:] - lambdas[:, :-1]) / (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+
+        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)[:, :-1]  # (batch_size, max_len)
+
+        u = torch.rand(lambdas.shape).to(device)
+        z = -torch.log(u).to(device)
+
+        slopes_mask = (torch.abs(slopes) < epsilon).bool()
+        slopes = torch.where(slopes_mask, torch.tensor(epsilon, device=device), slopes)
+
+        discriminant = (lambdas + slopes * event_times[:, :-1])**2 - 2 * z * slopes
+
+        discriminant_mask = (discriminant < 0).bool()
+        discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
+
+        inter_times = (-(lambdas + slopes * event_times[:, :-1]) + torch.sqrt(discriminant)) / (slopes * 2)
+        inter_times = torch.where(inter_times < 0 | discriminant_mask | slopes_mask, z / lambdas, inter_times)
+
+        inter_times = torch.clamp(inter_times, epsilon, None)
+
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+        
+        time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
+        
+        # with torch.no_grad():
+        #     if time_loss > 1000:
+        #         # find index with highest error
+        #         # Sum errors per sequence, then find max
+        #         errors = (pred_times * mask[:, 1:] - event_times[:, 1:] * mask[:, 1:])**2
+        #         total_errors_per_seq = errors.sum(dim=1)  # [batch_size]
+        #         max_error_index = total_errors_per_seq.argmax().item()
+        #         print("High forecasting loss detected!")
+        #         print("True times:", event_times[max_error_index, 1:] * mask[max_error_index, 1:])
+        #         print("Pred times:", pred_times[max_error_index] * mask[max_error_index, 1:])
+        #         print("Error:", errors[max_error_index])
+        #         print("Total sequence error:", errors[max_error_index].sum().item())
+        #         print("Total Error:", time_loss.item())
+        #         print("-"*50 + "\n")
+
+
+        # print("Slopes:", slopes[0])
+        # print("Lambdas:", lambdas[0])
+        # print("True inter times:", (event_times[0, 1:] - event_times[0, :-1]))
+        # print("Pred inter times:", inter_times[0])
+        # print("True times:", event_times[0, 1:] * mask[0, 1:])
+        # print("Pred times:", pred_times[0] * mask[0, :-1])
+        # print("Loss numerator:", F.mse_loss(pred_times * mask[:, :-1], event_times[:, 1:] * mask[:, :-1], reduction='sum'))
+        # print("Loss denominator:", torch.sum(mask[:, :-1]))
+        # print("Mask:", mask[0])
+        # print("Z:", z[0])
+        # print("-"*50 + "\n")
+
+        return time_loss
+
+    def compute_mle_forecasting_loss_linear_original(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        epsilon = 1e-4
         batch_size, max_len = event_times.shape
         device = event_times.device
 
@@ -548,8 +623,11 @@ class SurFTrainer():
             weight_decay=self.config.get('weight_decay', 1e-4)
         )
         
-        self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            self.optimizer, T_0=10, T_mult=2
+        # self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        #     self.optimizer, T_0=10, T_mult=2
+        # )
+        self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=num_epochs, eta_min=1e-6
         )
         
         best_loss = float('inf')

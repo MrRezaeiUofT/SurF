@@ -206,6 +206,7 @@ class MultiDomainTPPDataLoader:
             event_times[i, 1:seq_len + 1] = times_tensor.to(device)
             inter_event_times[i, 1:seq_len + 1] = torch.tensor(seq.inter_times, dtype=torch.float32).to(device)
             event_types[i, 1:seq_len + 1] = types_tensor.to(device) + self.starting_type_index_per_domain[seq.domain]
+            # event_types[i, seq_len + 1:] = -1
             
             # Mask events (not first)
             if seq_len > 1:

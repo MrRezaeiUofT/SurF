@@ -107,6 +107,14 @@ class SurFModel(nn.Module):
             nn.Linear(pred_net_hidden_dim, 1)
         )
 
+# 0, t1, ..., tN
+# lambda1: 0
+# lambda2: 0, t1
+# lambda_n: 0, t1, .., tN-1
+# lambdan+1: 0, t1, .., tN -> slope
+# lambdas: t1, .., tN, lambdan+1 (slope at tN)
+# tN and T slope
+
     def forward(self, 
                 abs_time_seq: torch.Tensor, 
                 inter_time_seq: torch.Tensor,
@@ -137,7 +145,7 @@ class SurFModel(nn.Module):
         # print(f"eos_mask: {eos_mask.shape if eos_mask is not None else 'None'}")
 
 
-        abs_time_seq, inter_time_seq = torch.log1p(abs_time_seq), torch.log1p(inter_time_seq)
+        abs_time_seq, inter_time_seq =(abs_time_seq)**(1/4), (inter_time_seq)**(1/4)
         # Type embedding
         type_emb = self.type_embedding(type_seq) # (batch_size, seq_len, type_embedding_dim)
 
@@ -159,7 +167,7 @@ class SurFModel(nn.Module):
         type_logits = self.type_net(x) # (batch_size, seq_len, type_embedding_dim)
 
         # Intensity prediction
-        intensity_preds = self.intensity_net(x) # (batch_size, seq_len, 2)
+        intensity_preds = self.intensity_net(x) # (batch_size, seq_len, 1)
 
         return type_logits, intensity_preds
     
