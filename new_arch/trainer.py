@@ -155,6 +155,7 @@ class SurFTrainer():
         last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = (last_alphas - last_lambdas) / (T_obs - last_times).clamp(min=epsilon)
         
         survival_time = (T_obs - last_times).clamp(min=0.0)
         survival_linear = last_lambdas * survival_time
@@ -306,7 +307,7 @@ class SurFTrainer():
         # compute dot product between outputs and all_type_embeddings for every combination
         type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1)) # (batch_size, max_len, num_types)
 
-        type_loss = F.cross_entropy(type_logits.reshape(-1, num_types), true_types.reshape(-1), ignore_index=-1)
+        type_loss = F.cross_entropy(type_logits.reshape(-1, num_types), true_types.reshape(-1), ignore_index=0)
         # type_loss = type_loss.view(batch_size, max_len)
 
         # compute type accuracy
