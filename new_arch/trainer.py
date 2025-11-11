@@ -371,8 +371,42 @@ class SurFTrainer():
     #     z = -torch.log(u).to(device)
     #     betas_mask = (betas.abs() < 1e-6).bool()
 
-
     def compute_mle_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        epsilon = 1e-4
+        batch_size, max_len = event_times.shape
+        device = event_times.device
+
+        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
+
+        lambda_diff = (lambdas[:, 1:] - lambdas[:, :-1])
+        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)
+
+        lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
+
+        u = torch.rand(lambdas.shape).to(device)
+        z = -torch.log(u).to(device)
+
+        inter_times = (lambda_diff * event_times[:, :-1] - z) / lambda_sum
+
+        inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
+
+        inter_times = torch.clamp(inter_times, epsilon, None)
+
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+        
+        time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
+
+        return time_loss
+
+
+    def compute_mle_forecasting_loss_linear_v2(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor) -> torch.Tensor:
         """
         Compute forecasting loss using negative log-likelihood for exponential distribution
         Args:
@@ -570,7 +604,13 @@ class SurFTrainer():
             combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss
             # Check for NaN
             if torch.isnan(combined_loss) or torch.isinf(combined_loss):
-                self.logger.warning(f"NaN/Inf loss detected in batch {num_batches}, skipping")
+                if torch.isnan(time_loss) or torch.isinf(time_loss):
+                    self.logger.warning(f"NaN/Inf time loss detected in batch {num_batches}, skipping")
+                if torch.isnan(type_loss) or torch.isinf(type_loss):
+                    self.logger.warning(f"NaN/Inf type loss detected in batch {num_batches}, skipping")
+                if torch.isnan(forecast_loss) or torch.isinf(forecast_loss):
+                    self.logger.warning(f"NaN/Inf forecast loss detected in batch {num_batches}, skipping")
+                # self.logger.warning(f"NaN/Inf loss detected in batch {num_batches}, skipping")
                 print("Losses:", time_loss.item(), type_loss.item(), forecast_loss.item())
                 num_batches += 1
                 continue
