@@ -335,7 +335,7 @@ class SurFTrainer():
                 return type_loss, type_accuracy
             return type_loss
 
-    def compute_matching_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False) -> torch.Tensor:
+    def compute_matching_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
         Compute forecasting loss using negative log-likelihood for exponential distribution
         Args:
@@ -367,12 +367,17 @@ class SurFTrainer():
         
         time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
 
-        if return_num_points:
-            return time_loss, torch.sum(mask[:, 1:]).item()
+        if return_mae:
+            mae_loss = F.l1_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])        
+            if return_num_points:
+                return time_loss, mae_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss, mae_loss
+        else:
+            if return_num_points:
+                return time_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss
 
-        return time_loss
-
-    def compute_mle_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False) -> torch.Tensor:
+    def compute_mle_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
         Compute forecasting loss using negative log-likelihood for exponential distribution
         Args:
@@ -403,10 +408,16 @@ class SurFTrainer():
         pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
         
         time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
-        
-        if return_num_points:
-            return time_loss, torch.sum(mask[:, 1:]).item()
-        return time_loss
+
+        if return_mae:
+            mae_loss = F.l1_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])        
+            if return_num_points:
+                return time_loss, mae_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss, mae_loss
+        else:
+            if return_num_points:
+                return time_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss
 
     
     def pretrain_epoch(self, batch_size: int, mask_prob: float = 0.15):
@@ -895,6 +906,7 @@ class SurFTrainer():
         time_losses = []
         type_accuracies = []
         forecast_losses = []
+        mae_losses = []
 
         num_total_losses = []
         num_time_losses = []
@@ -960,13 +972,13 @@ class SurFTrainer():
 
                 if self.config.get('lambda_func_form', 'linear') == 'linear':
                     if loss_type == 'matching':
-                        forecast_loss, num_forecast_events = self.compute_matching_forecasting_loss_linear(
-                            intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True
+                        forecast_loss, mae_loss, num_forecast_events = self.compute_matching_forecasting_loss_linear(
+                            intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True, return_mae=True
                         )
                     else:
-                        forecast_loss, num_forecast_events = self.compute_mle_forecasting_loss_linear(
-                            intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True
-                    ) 
+                        forecast_loss, mae_loss, num_forecast_events = self.compute_mle_forecasting_loss_linear(
+                            intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True, return_mae=True
+                        )
                 elif self.config.get('lambda_func_form', 'linear') == 'exp':
                     forecast_loss = torch.tensor(0.0, device=self.device)  # Placeholder for exp case
                     num_forecast_events = 1 # Dummy value
@@ -978,6 +990,7 @@ class SurFTrainer():
                     type_accuracies.append(type_accuracy.item() * num_type_events)
                     time_losses.append(time_loss.item() * num_time_events)
                     total_losses.append(total_loss.item() * num_time_events)
+                    mae_losses.append(mae_loss.item() * num_time_events)
 
                     num_total_losses.append(num_time_events)
                     num_time_losses.append(num_time_events)
@@ -993,11 +1006,13 @@ class SurFTrainer():
         avg_time_loss = np.sum(time_losses) / max(np.sum(num_time_losses), 1)
         avg_type_accuracy = np.sum(type_accuracies) / max(np.sum(num_type_accuracies), 1)
         avg_forecast_loss = np.sqrt(np.sum(forecast_losses) / max(np.sum(num_forecast_losses), 1))
+        avg_mae_loss = np.sum(mae_losses) / max(np.sum(num_time_losses), 1)
 
         return {
             'loss': avg_loss,
             'surf_loss': avg_time_loss,
             'time_rmse': avg_forecast_loss,
+            'time_mae': avg_mae_loss,
             'type_accuracy': avg_type_accuracy,
             'num_predictions': len(domain_data)
         }
