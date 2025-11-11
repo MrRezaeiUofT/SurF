@@ -27,6 +27,14 @@ def run_enhanced_experiment(config: DictConfig):
             loaded_domains.append(domain_name)
     
     print(f"\nLoaded {len(loaded_domains)} domains: {', '.join(loaded_domains)}")
+
+    # add num types to the config
+    with open(os.path.join(config['results_dir'], 'config.json'), 'r') as f:
+        saved_config = json.load(f)
+    saved_config['num_types'] = int(loader.max_event_types + 1)  # +1 for EOS token
+    with open(os.path.join(config['results_dir'], 'config.json'),
+                'w') as f:
+            json.dump(saved_config, f, indent=2)
     
     # Initialize enhanced model
     model = SurFModel(
@@ -65,14 +73,14 @@ def run_enhanced_experiment(config: DictConfig):
         for domain_name in loaded_domains:
             baseline = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
             pretrain_baseline_results[domain_name] = baseline
-            print(f"{domain_name:>15}: RMSE={baseline['time_rmse']:.6f}, "
+            print(f"{domain_name:>15}: RMSE={baseline['time_rmse']:.6f}, MAE={baseline['time_mae']:.6f}, "
                   f"SurF Loss={baseline['surf_loss']:.6f}, Acc={baseline['type_accuracy']:.4f}")
     
     # Fine-tune on each domain
     
     all_results = {}
 
-    if config.get('no_finetune', False):
+    if config.get('finetune', False):
     
     
         for domain_name in loaded_domains:
@@ -95,10 +103,12 @@ def run_enhanced_experiment(config: DictConfig):
             if domain_name in pretrain_baseline_results:
                 baseline = pretrain_baseline_results[domain_name]
                 rmse_imp = ((baseline['time_rmse'] - test_metrics['time_rmse']) / baseline['time_rmse']) * 100
+                mae_imp = ((baseline['time_mae'] - test_metrics['time_mae']) / baseline['time_mae']) * 100
                 acc_imp = ((test_metrics['type_accuracy'] - baseline['type_accuracy']) / baseline['type_accuracy']) * 100
                 
                 print(f"\n{domain_name.upper()} RESULTS:")
                 print(f"  Baseline RMSE: {baseline['time_rmse']:.6f} → Fine-tuned: {test_metrics['time_rmse']:.6f} ({rmse_imp:+.2f}%)")
+                print(f"  Baseline MAE:  {baseline['time_mae']:.6f} → Fine-tuned: {test_metrics['time_mae']:.6f} ({mae_imp:+.2f}%)")
                 print(f"  Baseline Acc:  {baseline['type_accuracy']:.4f} → Fine-tuned: {test_metrics['type_accuracy']:.4f} ({acc_imp:+.2f}%)")
             
             all_results[domain_name] = {
@@ -135,7 +145,7 @@ def main(cfg):
     
     # Build config
     config = vars(cfg)
-    config['do_pretrain'] = not cfg.no_pretrain
+    config['do_pretrain'] = cfg.pretrain
 
     os.makedirs(cfg['results_dir'], exist_ok=True)
 

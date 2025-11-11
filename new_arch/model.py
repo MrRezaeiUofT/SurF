@@ -176,89 +176,135 @@ class SurFModel(nn.Module):
         for param in self.parameters():
             param.requires_grad = True
 
+
+    @torch.no_grad()
+    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int) -> List[EventSequence]:
+        # Assumption: All context sequences have the same length and are from the same domain
+        epsilon = 1e-4
+        self.eval()
+        device = next(self.parameters()).device
+
+        history_times = torch.tensor([list(context_seq.times) for context_seq in context_seqs]).to(device)
+        history_types = torch.tensor([list(context_seq.types) for context_seq in context_seqs]).to(device)
+
+        batch_size, seq_len = history_times.shape
+
+        time_deltas = torch.zeros_like(history_times).to(device)
+        time_deltas[:, 1:] = history_times[:, 1:] - history_times[:, :-1]
+        
+        events = [[] for _ in range(batch_size)]
+        event_idx = 1
+        
+        for i in range(forecast_horizon):
+            times_tensor = torch.tensor(history_times, dtype=torch.float32, device=device)
+            types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
+            time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
+
+            type_outputs, lambdas = self.forward(
+                abs_time_seq=times_tensor.unsqueeze(-1),
+                inter_time_seq=time_deltas_tensor.unsqueeze(-1),
+                type_seq=types_tensor,
+                causal_mask=None,
+                src_key_padding_mask=None
+            )
+
+            all_type_embeddings = self.type_embedding.weight
+        
+            # compute dot product between outputs and all_type_embeddings for every combination
+            type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1))
+            next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size,)
+
+            lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
+
+            lambda_diff = (lambdas[:, 1:] - lambdas[:, :-1])[:, -1:]  # (batch_size, 1)
+            lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)[:, -1:]  # (batch_size, 1)
     
+            lambdas = lambdas[:, -1:]  # (batch_size, 1)
 
-    # @torch.no_grad()
-    # def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int,
-    #                      domain_ids: torch.Tensor) -> List[EventSequence]:
-    #     # Assumption: All context sequences have the same length and are from the same domain
+            u = torch.rand(lambdas.shape).to(device)
+            z = -torch.log(u).to(device)
+
+            inter_times = (lambda_diff * history_times[:, -1:] - z) / lambda_sum
+
+            inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
+
+            inter_times = torch.clamp(inter_times, epsilon, None)
+
+            next_times = history_times[:, -1:] + inter_times # (batch_size, max_len-1)
+
+            # print(next_times.shape, next_types.shape, inter_times.shape, history_times[:, -1].shape)
+
+            for i in range(batch_size):
+                events[i].append({
+                    'idx_event': event_idx,
+                    'type_event': next_types[i].item(),
+                    'time_since_start': next_times[i].item(),
+                    'time_since_last_event': inter_times[i].item()
+                })
+
+            history_times = torch.cat([history_times, next_times.to(device)], dim=1).to(history_times)
+            history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).to(device)], dim=1).to(history_types)
+            time_deltas = torch.cat([time_deltas, inter_times.to(device)], dim=1).to(time_deltas)
+            event_idx += 1
+            print(f"Forecasted event {event_idx} / {forecast_horizon}")
         
-    #     self.eval()
-    #     device = next(self.parameters()).device
-
-    #     history_times = torch.tensor([list(context_seq.times) for context_seq in context_seqs]).to(device)
-    #     history_types = torch.tensor([list(context_seq.types) for context_seq in context_seqs]).to(device)
-
-    #     batch_size, seq_len = history_times.shape
-
-    #     time_deltas = torch.zeros_like(history_times).to(device)
-    #     time_deltas[:, 1:] = history_times[:, 1:] - history_times[:, :-1]
+        event_sequences = [EventSequence(evts) for evts in events]
         
-    #     events = [[] for _ in range(batch_size)]
-    #     event_idx = 1
+        return event_sequences
+
+            ###############################################################
+            
+        #     intensity, slopes = self.compute_intensity_with_slope(history_encoding, time_deltas_tensor) # add time deltas
+            
+        #     lambda_vals = intensity[:, -1, 0]
+        #     alpha_vals = slopes[:, -1, 0]
+
+        #     lambda_vals = torch.clamp(lambda_vals, min=1e-8, max=100.0)
+
+        #     u = torch.rand(batch_size).to(device)
+        #     z = -torch.log(u).to(device)
+        #     # u = np.random.uniform(0, 1, batch_size)
+        #     # z = -np.log(u)
+
+        #     alpha_vals_mask = (alpha_vals < 1e-6).bool()
+        #     alpha_vals = torch.where(alpha_vals_mask, torch.tensor(1e-6, device=device), alpha_vals)
+
+        #     discriminant = lambda_vals ** 2 + 2 * alpha_vals * z
+
+        #     discriminant_mask = (discriminant < 0).bool()
+        #     discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
+
+        #     inter_times = (-lambda_vals + torch.sqrt(discriminant)) / alpha_vals
+        #     inter_times = torch.where(inter_times < 0 | discriminant_mask | alpha_vals_mask, z / lambda_vals, inter_times)
+
+        #     inter_times = torch.clamp(inter_times, 1e-6, forecast_horizon)
+
+        #     next_times = history_times[:, -1] + inter_times
+            
+        #     type_logits = self.type_predictor(history_encoding[:, -1])
+        #     type_probs = F.softmax(type_logits, dim=1).cpu().numpy()
+        #     # next_type = np.random.choice(self.num_event_types, p=type_probs) + 1
+
+        #     batch_size, num_event_types = type_probs.shape
+        #     next_types = np.array([
+        #         np.random.choice(num_event_types, p=type_probs[i])
+        #         for i in range(batch_size)
+        #     ]) + 1
+            
+        #     for i in range(batch_size):
+        #         events[i].append({
+        #             'idx_event': event_idx,
+        #             'type_event': next_types[i],
+        #             'time_since_start': next_times[i].item(),
+        #             'time_since_last_event': inter_times[i].item()
+        #         })
+            
+        #     history_times = torch.cat([history_times, next_times.unsqueeze(1).to(device)], dim=1).to(history_times)
+        #     history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).unsqueeze(1).to(device)], dim=1).to(history_types)
+        #     time_deltas = torch.cat([time_deltas, inter_times.unsqueeze(1).to(device)], dim=1).to(time_deltas)
+        #     event_idx += 1
+        #     print(f"Forecasted event {event_idx} / {forecast_horizon}")
         
-    #     for i in range(forecast_horizon):
-    #         times_tensor = torch.tensor(history_times, dtype=torch.float32, device=device)
-    #         types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
-    #         lengths_tensor = seq_len * torch.ones(batch_size, dtype=torch.long, device=device)
-    #         time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
-            
-    #         history_encoding, _, _ = self.encode_history( # it's expecting domain_ids instead of domain_name
-    #             times_tensor, types_tensor, lengths_tensor,
-    #             domain_ids=domain_ids.to(device)
-    #         )
-            
-    #         intensity, slopes = self.compute_intensity_with_slope(history_encoding, time_deltas_tensor) # add time deltas
-            
-    #         lambda_vals = intensity[:, -1, 0]
-    #         alpha_vals = slopes[:, -1, 0]
-
-    #         lambda_vals = torch.clamp(lambda_vals, min=1e-8, max=100.0)
-
-    #         u = torch.rand(batch_size).to(device)
-    #         z = -torch.log(u).to(device)
-    #         # u = np.random.uniform(0, 1, batch_size)
-    #         # z = -np.log(u)
-
-    #         alpha_vals_mask = (alpha_vals < 1e-6).bool()
-    #         alpha_vals = torch.where(alpha_vals_mask, torch.tensor(1e-6, device=device), alpha_vals)
-
-    #         discriminant = lambda_vals ** 2 + 2 * alpha_vals * z
-
-    #         discriminant_mask = (discriminant < 0).bool()
-    #         discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
-
-    #         inter_times = (-lambda_vals + torch.sqrt(discriminant)) / alpha_vals
-    #         inter_times = torch.where(inter_times < 0 | discriminant_mask | alpha_vals_mask, z / lambda_vals, inter_times)
-
-    #         inter_times = torch.clamp(inter_times, 1e-6, forecast_horizon)
-
-    #         next_times = history_times[:, -1] + inter_times
-            
-    #         type_logits = self.type_predictor(history_encoding[:, -1])
-    #         type_probs = F.softmax(type_logits, dim=1).cpu().numpy()
-    #         # next_type = np.random.choice(self.num_event_types, p=type_probs) + 1
-
-    #         batch_size, num_event_types = type_probs.shape
-    #         next_types = np.array([
-    #             np.random.choice(num_event_types, p=type_probs[i])
-    #             for i in range(batch_size)
-    #         ]) + 1
-            
-    #         for i in range(batch_size):
-    #             events[i].append({
-    #                 'idx_event': event_idx,
-    #                 'type_event': next_types[i],
-    #                 'time_since_start': next_times[i].item(),
-    #                 'time_since_last_event': inter_times[i].item()
-    #             })
-            
-    #         history_times = torch.cat([history_times, next_times.unsqueeze(1).to(device)], dim=1).to(history_times)
-    #         history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).unsqueeze(1).to(device)], dim=1).to(history_types)
-    #         time_deltas = torch.cat([time_deltas, inter_times.unsqueeze(1).to(device)], dim=1).to(time_deltas)
-    #         event_idx += 1
-    #         print(f"Forecasted event {event_idx} / {forecast_horizon}")
+        # event_sequences = [EventSequence(evts) for evts in events]
         
-    #     event_sequences = [EventSequence(evts) for evts in events]
-        
-    #     return event_sequences
+        # return event_sequences
