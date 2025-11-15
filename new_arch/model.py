@@ -190,7 +190,7 @@ class SurFModel(nn.Module):
         batch_size, seq_len = history_times.shape
 
         time_deltas = torch.zeros_like(history_times).to(device)
-        time_deltas[:, 1:] = history_times[:, 1:] - history_times[:, :-1]
+        time_deltas[:, 1:] = torch.abs(history_times[:, 1:] - history_times[:, :-1])
         
         events = [[] for _ in range(batch_size)]
         event_idx = 1

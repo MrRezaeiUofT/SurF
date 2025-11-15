@@ -809,8 +809,10 @@ class SurFTrainer():
         self.optimizer = optim.AdamW(trainable_params, lr=learning_rate,
                                     weight_decay=self.config.get('weight_decay', 1e-4))
         
-        self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer, T_0=5, T_mult=2)
-        
+        # self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer, T_0=5, T_mult=2)
+        self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=num_epochs, eta_min=1e-6
+        )
         # Initialize domain history
         self.training_history['finetune'][domain_name] = {
             'epochs': [],

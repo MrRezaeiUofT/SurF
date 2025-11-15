@@ -54,7 +54,7 @@ def run_enhanced_experiment(config: DictConfig):
     trainer = SurFTrainer(model, loader, config['device'], config)
     
     # Pre-train
-    if config.get('do_pretrain', True):
+    if config.get('pretrain', True):
         trainer.pretrain(config['pretrain_epochs'], config['batch_size'], config['pretrain_lr'])
     
     # Evaluate baseline
@@ -82,10 +82,24 @@ def run_enhanced_experiment(config: DictConfig):
 
     if config.get('finetune', False):
     
-    
         for domain_name in loaded_domains:
+
+            base_model = SurFModel(
+                num_types=loader.max_event_types + 1, # +1 for EOS token
+                time_embedding_dim=config['time_embedding_dim'],
+                type_embedding_dim=config['type_embedding_dim'],
+                pred_net_hidden_dim=config['pred_net_hidden_dim'],
+                transformer_ff_dim=config['transformer_ff_dim'],
+                transformer_layers=config['transformer_layers'],
+                transformer_heads=config['transformer_heads'],
+                dropout=config['dropout']
+            )
+            if os.path.exists(pretrain_path):
+                base_model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))
+
+            finetune_trainer = SurFTrainer(base_model, loader, config['device'], config)
             # Fine-tune
-            trainer.finetune_on_domain(
+            finetune_trainer.finetune_on_domain(
                 domain_name,
                 config['finetune_epochs'],
                 config['batch_size'],
@@ -97,7 +111,7 @@ def run_enhanced_experiment(config: DictConfig):
             if os.path.exists(finetuned_path):
                 model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
             
-            test_metrics = trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
+            test_metrics = finetune_trainer.evaluate_domain(domain_name, 'test', config['batch_size'])
             
             # Calculate improvement
             if domain_name in pretrain_baseline_results:
@@ -113,7 +127,7 @@ def run_enhanced_experiment(config: DictConfig):
             
             all_results[domain_name] = {
                 'baseline_metrics': pretrain_baseline_results.get(domain_name, {}),
-                'finetune_history': trainer.training_history['finetune'][domain_name],
+                'finetune_history': finetune_trainer.training_history['finetune'][domain_name],
                 'test_metrics': test_metrics
             }
     else:

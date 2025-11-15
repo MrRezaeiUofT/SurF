@@ -255,6 +255,32 @@ def main(cfg):
 
     for i in range(len(forecast_seqs)):
         forecast_seqs[i].types = [forecast_seqs[i].types[j] + data_loader.starting_type_index_per_domain[eval_cfg['dataset_name']] for j in range(len(forecast_seqs[i].types))]
+    
+    # for each sequence, save the context, ground truth forecast, and predicted forecast to a json file
+    overall_seq_dict = {}
+    for i in range(len(context_seqs)):
+        seq_dict = {
+            'context': {
+                'times': [float(t) for t in context_seqs[i].times],
+                'types': [int(t) for t in context_seqs[i].types],
+                'inter_times': [float(t) for t in context_seqs[i].inter_times],
+            },
+            'ground_truth_forecast': {
+                'times': [float(t) for t in forecast_seqs[i].times],
+                'types': [int(t) for t in forecast_seqs[i].types],
+                'inter_times': [float(t) for t in forecast_seqs[i].inter_times],
+            },
+            'predicted_forecast': {
+                'times': [float(t) for t in pred_forecast_seqs[i].times],
+                'types': [int(t) for t in pred_forecast_seqs[i].types],
+                'inter_times': [float(t) for t in pred_forecast_seqs[i].inter_times],
+            }
+        }
+        overall_seq_dict[f'seq_{i}'] = seq_dict
+    os.makedirs(eval_cfg['eval_save_path'], exist_ok=True)
+    with open(os.path.join(eval_cfg['eval_save_path'], eval_cfg['predictions_name']), 'w') as f:
+        json.dump(overall_seq_dict, f, indent=4)
+    print(f"\nForecasting predictions saved to '{os.path.join(eval_cfg['eval_save_path'], eval_cfg['predictions_name'])}'")
 
     plot_forecasting_visualization(context_seqs, forecast_seqs, pred_forecast_seqs, 
                                    num_types=data_loader.num_event_types_per_domain[eval_cfg['dataset_name']], 
@@ -333,6 +359,7 @@ if __name__ == "__main__":
                 'forecast_analysis_plot_name': f'surf_forecasting_analysis_{dataset}.png',
                 'eval_json_name': f'surf_forecasting_evaluation_{dataset}.json',
                 'forecast_times_plot_name': f'forecast_times_{dataset}.png',
+                "predictions_name": f'surf_forecasting_predictions_{dataset}.json',
                 "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'pretrained', dataset)
             }
 
@@ -367,6 +394,7 @@ if __name__ == "__main__":
                 'forecast_analysis_plot_name': f'finetuned_{dataset}.png',
                 'eval_json_name': f'surf_forecasting_evaluation_finetuned_{dataset}.json',
                 'forecast_times_plot_name': f'forecast_times_finetuned_{dataset}.png',
+                'predictions_name': f'surf_forecasting_predictions_finetuned_{dataset}.json',
                 "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'finetuned', dataset)
             }
 
