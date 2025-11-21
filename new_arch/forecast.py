@@ -9,6 +9,46 @@ import os
 import traceback
 from copy import deepcopy
 
+def evaluate_forecasting_separately(context_seqs: List[EventSequence],
+                        gt_seqs: List[EventSequence], 
+                         forecasted_seqs: List[EventSequence],
+                         max_horizon: int,
+                         save_dir: str = 'results_forecasting',
+                         filename: str = 'surf_forecasting_evaluation_separate.json'
+                        ) -> Dict:
+    # use torch cumsum for efficiency
+
+    total_mae_time_per_horizon = [0.0 for _ in range(max_horizon)]
+    total_type_accuracy_per_horizon = [0.0 for _ in range(max_horizon)]
+    num_sequences = 0
+
+    for i, seq in enumerate(context_seqs):
+        
+        min_length = min(forecasted_seqs[i].length, gt_seqs[i].length, max_horizon)
+        if min_length > 0:
+            time_errors = torch.cumsum(torch.abs(torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length])), dim=0)
+            correct_types = torch.cumsum(torch.tensor([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
+                                for j in range(min_length)], dtype=torch.float32), dim=0)
+            
+            for h in range(min_length):
+                total_mae_time_per_horizon[h] += time_errors[h].item() / (h + 1)
+                total_type_accuracy_per_horizon[h] += correct_types[h].item() / (h + 1)
+        
+        num_sequences += 1
+    
+    if num_sequences == 0:
+        return {}
+    analysis_path = os.path.join(save_dir, filename)
+    with open(analysis_path, 'w') as f:
+        json.dump({
+            'mae_time_per_horizon': [total_mae_time_per_horizon[h] / num_sequences for h in range(max_horizon)],
+            'type_acc_per_horizon': [total_type_accuracy_per_horizon[h] / num_sequences for h in range(max_horizon)],
+            'n_seqs': num_sequences
+        }, f, indent=4)
+    print(f"\nForecasting evaluation (separate horizons) saved to '{analysis_path}'")
+
+
+
 def evaluate_forecasting(context_seqs: List[EventSequence], 
                          gt_seqs: List[EventSequence],
                         forecasted_seqs: List[EventSequence],
@@ -291,6 +331,11 @@ def main(cfg):
     evaluate_forecasting(context_seqs, forecast_seqs, pred_forecast_seqs,
                          save_dir=eval_cfg['eval_save_path'],
                          filename=eval_cfg['eval_json_name'])
+    
+    evaluate_forecasting_separately(context_seqs, forecast_seqs, pred_forecast_seqs,
+                         max_horizon=eval_cfg['forecast_horizon'],
+                         save_dir=eval_cfg['eval_save_path'],
+                         filename=eval_cfg['eval_separate_json_name'])
 
     plot_forecasting_simple(eval_cfg, context_seqs, forecast_seqs, pred_forecast_seqs, num_examples=eval_cfg['forecast_times_num_examples'])
 
@@ -315,7 +360,7 @@ if __name__ == "__main__":
                 'dataset_name': 'stackoverflow',
                 'min_seq_len': 50,
                 'context_size': 30,
-                'forecast_horizon': 20,
+                'forecast_horizon': 10,
             },
             'taxi':
             {
@@ -358,6 +403,7 @@ if __name__ == "__main__":
                 'model_name': f'pretrained_foundation.pth',
                 'forecast_analysis_plot_name': f'surf_forecasting_analysis_{dataset}.png',
                 'eval_json_name': f'surf_forecasting_evaluation_{dataset}.json',
+                'eval_separate_json_name': f'surf_forecasting_evaluation_separate_{dataset}.json',
                 'forecast_times_plot_name': f'forecast_times_{dataset}.png',
                 "predictions_name": f'surf_forecasting_predictions_{dataset}.json',
                 "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'pretrained', dataset)
@@ -393,6 +439,7 @@ if __name__ == "__main__":
                 'model_name': f'finetuned_{dataset}.pth',
                 'forecast_analysis_plot_name': f'finetuned_{dataset}.png',
                 'eval_json_name': f'surf_forecasting_evaluation_finetuned_{dataset}.json',
+                'eval_separate_json_name': f'surf_forecasting_evaluation_separate_finetuned_{dataset}.json',
                 'forecast_times_plot_name': f'forecast_times_finetuned_{dataset}.png',
                 'predictions_name': f'surf_forecasting_predictions_finetuned_{dataset}.json',
                 "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'finetuned', dataset)

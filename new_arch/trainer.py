@@ -10,6 +10,7 @@ import numpy as np
 import torch.optim as optim
 from data import MultiDomainTPPDataLoader, EventSequence
 from tqdm import tqdm
+from typing import Tuple, List, Dict, Any
 
 class SurFTrainer():
     def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict):
@@ -30,7 +31,11 @@ class SurFTrainer():
                 'forecast_loss': [],
                 'total_loss': [],
                 'learning_rate': [],
-                'time_per_epoch': []
+                'time_per_epoch': [],
+                'dev_type_loss': [],
+                'dev_time_loss': [],
+                'dev_forecast_loss': [],
+                'dev_total_loss': []
             },
             'finetune': {}
         }
@@ -578,7 +583,8 @@ class SurFTrainer():
         return avg_time, avg_type, avg_forecast, avg_total
 
     
-    def pretrain(self, num_epochs: int, batch_size: int, learning_rate: float):
+    def pretrain(self, num_epochs: int, batch_size: int, learning_rate: float, patience: int = 10, early_stopping_min_epochs: int = 10,
+                  model_save_name:str = 'pretrained_foundation.pth', perform_early_stopping: bool = False):
         """Multi-domain pre-training with detailed tracking"""
         self.logger.info("\n" + "="*80)
         self.logger.info("PHASE 1: MULTI-DOMAIN PRE-TRAINING")
@@ -599,11 +605,20 @@ class SurFTrainer():
         )
         
         best_loss = float('inf')
+        best_dev_loss = float('inf')
+        patience_counter = 0
+        all_domains = list(self.loader.domains.keys())
         
         for epoch in range(num_epochs):
             epoch_start = time.time()
             
             time_loss, type_loss, forecast_loss, total_loss = self.pretrain_epoch(batch_size, self.config.get('mask_prob', 0.15))
+
+            dev_metrics = self.evaluate(all_domains,'dev', batch_size)
+            dev_time_loss = dev_metrics['surf_loss']
+            dev_type_loss = dev_metrics['type_loss']
+            dev_forecast_loss = dev_metrics['time_rmse']**2
+            dev_total_loss = dev_metrics['loss']
             
             self.scheduler.step()
             epoch_time = time.time() - epoch_start
@@ -616,6 +631,10 @@ class SurFTrainer():
             self.training_history['pretrain']['total_loss'].append(total_loss)
             self.training_history['pretrain']['learning_rate'].append(self.optimizer.param_groups[0]['lr'])
             self.training_history['pretrain']['time_per_epoch'].append(epoch_time)
+            self.training_history['pretrain']['dev_time_loss'].append(dev_time_loss)
+            self.training_history['pretrain']['dev_type_loss'].append(dev_type_loss)
+            self.training_history['pretrain']['dev_forecast_loss'].append(dev_forecast_loss)
+            self.training_history['pretrain']['dev_total_loss'].append(dev_total_loss)
 
             # Log metrics
             self.log_metrics('pretrain', 'all_domains', epoch, -1, {
@@ -623,24 +642,48 @@ class SurFTrainer():
                 'time_loss': time_loss,
                 'type_loss': type_loss,
                 'forecast_loss': forecast_loss,
+                'dev_loss': dev_total_loss,
+                'dev_time_loss': dev_time_loss,
+                'dev_type_loss': dev_type_loss,
+                'dev_forecast_loss': dev_forecast_loss,
                 'learning_rate': self.optimizer.param_groups[0]['lr']
             })
-            
-            if total_loss < best_loss:
-                best_loss = total_loss
+
+            # Save best
+            if dev_total_loss < best_dev_loss:
+                best_dev_loss = dev_total_loss
+                patience_counter = 0
                 torch.save(self.model.state_dict(),
-                          os.path.join(self.results_dir, 'pretrained_foundation.pth'))
-                self.logger.info(f"  → Epoch {epoch}: New best (loss: {best_loss:.6f})")
+                        os.path.join(self.results_dir, model_save_name))
+                self.logger.info(f"  → Epoch {epoch}: New best (dev loss: {best_dev_loss:.6f})")
+            else:
+                if epoch >= early_stopping_min_epochs:
+                    patience_counter += 1
+            
+            # if total_loss < best_loss:
+            #     best_loss = total_loss
+            #     torch.save(self.model.state_dict(),
+            #               os.path.join(self.results_dir, model_save_name))
+            #     self.logger.info(f"  → Epoch {epoch}: New best (train loss: {best_loss:.6f})")
             
             # if epoch % 5 == 0:
             self.logger.info(
-                f"Epoch {epoch:3d}/{num_epochs} | "
+                f"Train Metrics - Epoch {epoch:3d}/{num_epochs} | "
                 f"Time: {time_loss:.6f} | Type: {type_loss:.6f} | Forecast: {forecast_loss:.6f} | "
                 f"Total: {total_loss:.6f} | Time: {epoch_time:.2f}s | "
                 f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
             )
+            self.logger.info(
+                f" Dev Metrics - Epoch {epoch:3d}/{num_epochs} | "
+                f"Time: {dev_time_loss:.6f} | Type: {dev_type_loss:.6f} | Forecast: {dev_forecast_loss:.6f} | "
+                f"Total: {dev_total_loss:.6f}"
+            )
+
+            if patience_counter >= patience and epoch >= early_stopping_min_epochs and perform_early_stopping:
+                self.logger.info(f"Early stopping at epoch {epoch}")
+                break
         
-        self.logger.info(f"\nPre-training completed. Best loss: {best_loss:.6f}")
+        self.logger.info(f"\nPre-training completed. Best dev loss: {best_dev_loss:.6f}")
         
         # Save history
         with open(os.path.join(self.results_dir, 'pretrain_history.json'), 'w') as f:
@@ -787,7 +830,7 @@ class SurFTrainer():
 
 
     def finetune_on_domain(self, domain_name: str, num_epochs: int, batch_size: int,
-                          learning_rate: float):
+                          learning_rate: float, patience: int = 10):
         """Fine-tune with comprehensive tracking"""
         self.logger.info(f"\n{'='*80}")
         self.logger.info(f"PHASE 2: FINE-TUNING ON {domain_name.upper()}")
@@ -826,7 +869,6 @@ class SurFTrainer():
         
         best_dev_loss = float('inf')
         patience_counter = 0
-        patience = 10
         
         for epoch in range(num_epochs):
             epoch_start = time.time()
@@ -835,7 +877,7 @@ class SurFTrainer():
             self.scheduler.step()
             
             # Evaluate
-            dev_metrics = self.evaluate_domain(domain_name, 'dev', batch_size)
+            dev_metrics = self.evaluate([domain_name], 'dev', batch_size)
             epoch_time = time.time() - epoch_start
             
             # Track
@@ -897,21 +939,24 @@ class SurFTrainer():
                    f"{metrics.get('type_accuracy', 'N/A')},"
                    f"{metrics.get('learning_rate', 'N/A')}\n")
 
-
-    def evaluate_domain(self, domain_name: str, split: str = 'test', batch_size: int = 32):
+    def evaluate(self, domains: List[str], split: str = 'test', batch_size: int = 32):
         """Comprehensive evaluation"""
         self.model.eval()
+
+        all_data = []
         
-        domain_data = self.loader.get_domain_data(domain_name, split)
+        for domain_name in domains:
+            domain_data = self.loader.get_domain_data(domain_name, split)
+            all_data.extend(domain_data)
         
-        total_losses = []
         time_losses = []
         type_accuracies = []
+        type_losses = []
         forecast_losses = []
         mae_losses = []
 
-        num_total_losses = []
         num_time_losses = []
+        num_type_losses = []
         num_type_accuracies = []
         num_forecast_losses = []
         num_batches = 0
@@ -921,10 +966,11 @@ class SurFTrainer():
         causal_mask = torch.triu(torch.ones((self.loader.max_seq_length +1, self.loader.max_seq_length +1), device=self.device), diagonal=1).bool()
         
         with torch.no_grad():
-            for i in range(0, len(domain_data), batch_size):
-                batch_indices = list(range(i, min(i + batch_size, len(domain_data))))
+            pbar = tqdm(range(0, len(all_data), batch_size), desc="Eval Batches") 
+            for i in pbar:
+                batch_indices = list(range(i, min(i + batch_size, len(all_data))))
                 
-                batch_data = self.loader.get_batch(domain_data, batch_indices, self.device)
+                batch_data = self.loader.get_batch(all_data, batch_indices, self.device)
                 
                 if batch_data is None:
                     continue
@@ -985,37 +1031,46 @@ class SurFTrainer():
                     forecast_loss = torch.tensor(0.0, device=self.device)  # Placeholder for exp case
                     num_forecast_events = 1 # Dummy value
 
-                total_loss = time_loss + forecast_loss + type_loss
+                total_loss = time_loss + self.config.get("forecast_loss_weight", 1.0) * forecast_loss + self.config.get("type_loss_weight", 1.0) * type_loss
 
                 if not (torch.isnan(total_loss) or torch.isinf(total_loss)):
                     forecast_losses.append(forecast_loss.item() * num_forecast_events)
                     type_accuracies.append(type_accuracy.item() * num_type_events)
                     time_losses.append(time_loss.item() * num_time_events)
-                    total_losses.append(total_loss.item() * num_time_events)
-                    mae_losses.append(mae_loss.item() * num_time_events)
+                    mae_losses.append(mae_loss.item() * num_forecast_events)
+                    type_losses.append(type_loss.item() * num_type_events)
 
-                    num_total_losses.append(num_time_events)
                     num_time_losses.append(num_time_events)
                     num_type_accuracies.append(num_type_events)
                     num_forecast_losses.append(num_forecast_events)
+                    num_type_losses.append(num_type_events)
                     num_batches += 1
+                
+                tqdm.set_postfix(pbar, {
+                    'dev_total_loss': total_loss.item(),
+                    'dev_time_loss': time_loss.item(),
+                    'dev_type_loss': type_loss.item(),
+                    'dev_forecast_loss': forecast_loss.item(),
+                    'dev_mae_loss': mae_loss.item(),
+                })
         
         # avg_loss = np.mean(total_losses) if total_losses else 0.0
         # avg_time_loss = np.mean(time_losses) if time_losses else 0.0
         # avg_type_accuracy = np.mean(type_accuracies) if type_accuracies else 0.0
         # avg_forecast_loss = np.mean(forecast_losses) if forecast_losses else 0.0
-        avg_loss = np.sum(total_losses) / max(np.sum(num_total_losses), 1)
         avg_time_loss = np.sum(time_losses) / max(np.sum(num_time_losses), 1)
+        avg_type_loss = np.sum(type_losses) / max(np.sum(num_type_losses), 1)
         avg_type_accuracy = np.sum(type_accuracies) / max(np.sum(num_type_accuracies), 1)
-        avg_forecast_loss = np.sqrt(np.sum(forecast_losses) / max(np.sum(num_forecast_losses), 1))
-        avg_mae_loss = np.sum(mae_losses) / max(np.sum(num_time_losses), 1)
-
+        avg_rmse = np.sqrt(np.sum(forecast_losses) / max(np.sum(num_forecast_losses), 1))
+        avg_mae_loss = np.sum(mae_losses) / max(np.sum(num_forecast_losses), 1)
+        avg_loss = avg_time_loss + self.config.get("forecast_loss_weight", 1.0) * avg_rmse ** 2 + self.config.get("type_loss_weight", 1.0) * avg_type_loss
         return {
             'loss': avg_loss,
             'surf_loss': avg_time_loss,
-            'time_rmse': avg_forecast_loss,
+            'type_loss': avg_type_loss,
+            'time_rmse': avg_rmse,
             'time_mae': avg_mae_loss,
             'type_accuracy': avg_type_accuracy,
-            'num_predictions': len(domain_data)
+            'num_predictions': len(all_data)
         }
     
