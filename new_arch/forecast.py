@@ -19,6 +19,7 @@ def evaluate_forecasting_separately(context_seqs: List[EventSequence],
     # use torch cumsum for efficiency
 
     total_mae_time_per_horizon = [0.0 for _ in range(max_horizon)]
+    total_mse_time_per_horizon = [0.0 for _ in range(max_horizon)]
     total_type_accuracy_per_horizon = [0.0 for _ in range(max_horizon)]
     num_sequences = 0
 
@@ -27,12 +28,14 @@ def evaluate_forecasting_separately(context_seqs: List[EventSequence],
         min_length = min(forecasted_seqs[i].length, gt_seqs[i].length, max_horizon)
         if min_length > 0:
             time_errors = torch.cumsum(torch.abs(torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length])), dim=0)
+            mse_errors = torch.cumsum((torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length]))**2, dim=0)
             correct_types = torch.cumsum(torch.tensor([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
                                 for j in range(min_length)], dtype=torch.float32), dim=0)
             
             for h in range(min_length):
-                total_mae_time_per_horizon[h] += time_errors[h].item() / (h + 1)
-                total_type_accuracy_per_horizon[h] += correct_types[h].item() / (h + 1)
+                total_mae_time_per_horizon[h] += time_errors[h].item()
+                total_mse_time_per_horizon[h] += mse_errors[h].item()
+                total_type_accuracy_per_horizon[h] += correct_types[h].item()
         
         num_sequences += 1
     
@@ -41,8 +44,9 @@ def evaluate_forecasting_separately(context_seqs: List[EventSequence],
     analysis_path = os.path.join(save_dir, filename)
     with open(analysis_path, 'w') as f:
         json.dump({
-            'mae_time_per_horizon': [total_mae_time_per_horizon[h] / num_sequences for h in range(max_horizon)],
-            'type_acc_per_horizon': [total_type_accuracy_per_horizon[h] / num_sequences for h in range(max_horizon)],
+            'mae_time_per_horizon': [total_mae_time_per_horizon[h] / (num_sequences * (h + 1)) for h in range(max_horizon)],
+            'rmse_time_per_horizon': [(total_mse_time_per_horizon[h] / (num_sequences * (h + 1))) ** 0.5 for h in range(max_horizon)],
+            'type_acc_per_horizon': [total_type_accuracy_per_horizon[h] / (num_sequences * (h + 1)) for h in range(max_horizon)],
             'n_seqs': num_sequences
         }, f, indent=4)
     print(f"\nForecasting evaluation (separate horizons) saved to '{analysis_path}'")
@@ -57,7 +61,9 @@ def evaluate_forecasting(context_seqs: List[EventSequence],
                         ) -> Dict:
         
     total_mae_time = 0.0
-    total_type_accuracy = 0.0
+    total_mse_time = 0.0
+    total_lengths = 0
+    total_correct_types = 0
     num_sequences = 0
 
     for i, seq in enumerate(context_seqs):
@@ -66,11 +72,11 @@ def evaluate_forecasting(context_seqs: List[EventSequence],
         if min_length > 0:
             time_errors = [abs(forecasted_seqs[i].times[j] - gt_seqs[i].times[j]) # TODO: this should be inter arrival times
                           for j in range(min_length)]
-            total_mae_time += np.mean(time_errors)
-
-            correct_types = sum([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
+            total_mae_time += sum(time_errors) 
+            total_mse_time += sum([err**2 for err in time_errors])
+            total_correct_types += sum([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
                                 for j in range(min_length)])
-            total_type_accuracy += correct_types / min_length
+            total_lengths += min_length
         
         num_sequences += 1
     
@@ -81,15 +87,17 @@ def evaluate_forecasting(context_seqs: List[EventSequence],
 
     with open(analysis_path, 'w') as f:
         json.dump({
-            'mae_time': total_mae_time / num_sequences,
-            'type_acc': total_type_accuracy / num_sequences,
+            'mae_time': total_mae_time / total_lengths,
+            'rmse_time': (total_mse_time / total_lengths) ** 0.5,
+            'type_acc': total_correct_types / total_lengths,
             'n_seqs': num_sequences
         }, f, indent=4)
     print(f"\nForecasting evaluation saved to '{analysis_path}'")
 
     return {
-        'mae_time': total_mae_time / num_sequences,
-        'type_acc': total_type_accuracy / num_sequences,
+        'mae_time': total_mae_time / total_lengths,
+        'rmse_time': (total_mse_time / total_lengths) ** 0.5,
+        'type_acc': total_correct_types / total_lengths,
         'n_seqs': num_sequences
     }
 
@@ -196,7 +204,8 @@ def plot_forecasting_visualization(context_seqs: List[EventSequence],
 
 
 def plot_forecasting_simple(eval_cfg, context_seqs, forecast_seqs, pred_forecast_seqs, num_examples):
-    indices = np.random.randint(0, len(context_seqs) - 1, size=num_examples)
+    # indices = np.random.randint(0, len(context_seqs) - 1, size=num_examples)
+    indices = list(range(num_examples))
     # plot the first sequence's ground truth and forecasted inter arrival times
     for index in indices:
         orig_inter_arrival_times = [event['time_since_last_event'] for event in context_seqs[index].events]
@@ -258,13 +267,16 @@ def main(cfg):
     for domain in train_cfg['domains']:
         data_loader.load_domain(domain)
 
-    sequences = data_loader.get_domain_data(eval_cfg['dataset_name'], 'test')[:num_sequences]
+    sequences = data_loader.get_domain_data(eval_cfg['dataset_name'], 'test')
 
-    sequences = [seq for seq in sequences if seq.length > eval_cfg['min_seq_len']]
+    sequences = [seq for seq in sequences if seq.length >= eval_cfg['min_seq_len']]
     context_seqs, forecast_seqs = split_sequence_for_forecasting(sequences, context_size = eval_cfg['context_size'])
 
     for i in range(len(context_seqs)):
         context_seqs[i].types = [context_seqs[i].types[j] + data_loader.starting_type_index_per_domain[eval_cfg['dataset_name']] for j in range(len(context_seqs[i].types))]
+        context_seqs[i].types = [0] + context_seqs[i].types
+        context_seqs[i].times = [0.0] + context_seqs[i].times
+        context_seqs[i].inter_times = [0.0] + context_seqs[i].inter_times
 
     model = SurFModel(
         num_types=train_cfg['num_types'],
@@ -281,6 +293,8 @@ def main(cfg):
     # state_dict = torch.load("/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/enhanced_surf_results_good_old/amazon/pretrained_foundation.pth", map_location=device)
     model.load_state_dict(state_dict)
 
+    print("Number of parameters:", sum(p.numel() for p in model.parameters() if p.requires_grad))
+    
     model.eval()
     horizon = eval_cfg['forecast_horizon']
     pred_forecast_seqs = model.forecast_sequence(context_seqs, horizon)
@@ -322,11 +336,11 @@ def main(cfg):
         json.dump(overall_seq_dict, f, indent=4)
     print(f"\nForecasting predictions saved to '{os.path.join(eval_cfg['eval_save_path'], eval_cfg['predictions_name'])}'")
 
-    plot_forecasting_visualization(context_seqs, forecast_seqs, pred_forecast_seqs, 
-                                   num_types=data_loader.num_event_types_per_domain[eval_cfg['dataset_name']], 
-                                   save_dir=eval_cfg['eval_save_path'],
-                                   filename=eval_cfg['forecast_analysis_plot_name'],
-                                   types_starting_index=data_loader.starting_type_index_per_domain[eval_cfg['dataset_name']])
+    # plot_forecasting_visualization(context_seqs, forecast_seqs, pred_forecast_seqs, 
+    #                                num_types=data_loader.num_event_types_per_domain[eval_cfg['dataset_name']], 
+    #                                save_dir=eval_cfg['eval_save_path'],
+    #                                filename=eval_cfg['forecast_analysis_plot_name'],
+    #                                types_starting_index=data_loader.starting_type_index_per_domain[eval_cfg['dataset_name']])
     
     evaluate_forecasting(context_seqs, forecast_seqs, pred_forecast_seqs,
                          save_dir=eval_cfg['eval_save_path'],
@@ -343,9 +357,9 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_v4",
             'num_sequences': 100,
-            "forecast_times_num_examples": 5
+            "forecast_times_num_examples": 10
             },
         "eval_domains": {
             'amazon':

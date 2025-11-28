@@ -189,8 +189,9 @@ class SurFModel(nn.Module):
 
         batch_size, seq_len = history_times.shape
 
-        time_deltas = torch.zeros_like(history_times).to(device)
-        time_deltas[:, 1:] = torch.abs(history_times[:, 1:] - history_times[:, :-1])
+        time_deltas = torch.tensor([list(context_seq.inter_times) for context_seq in context_seqs]).to(device)
+        # time_deltas = torch.zeros_like(history_times).to(device)
+        # time_deltas[:, 1:] = torch.abs(history_times[:, 1:] - history_times[:, :-1])
         
         events = [[] for _ in range(batch_size)]
         event_idx = 1
@@ -199,12 +200,12 @@ class SurFModel(nn.Module):
             times_tensor = torch.tensor(history_times, dtype=torch.float32, device=device)
             types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
             time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
-
+            causal_mask = torch.triu(torch.ones((times_tensor.shape[1], times_tensor.shape[1]), device=device), diagonal=1).bool()
             type_outputs, lambdas = self.forward(
                 abs_time_seq=times_tensor.unsqueeze(-1),
                 inter_time_seq=time_deltas_tensor.unsqueeze(-1),
                 type_seq=types_tensor,
-                causal_mask=None,
+                causal_mask=causal_mask,
                 src_key_padding_mask=None
             )
 
@@ -216,7 +217,6 @@ class SurFModel(nn.Module):
 
             lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
 
-            lambda_diff = (lambdas[:, 1:] - lambdas[:, :-1])[:, -1:]  # (batch_size, 1)
             lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)[:, -1:]  # (batch_size, 1)
     
             lambdas = lambdas[:, -1:]  # (batch_size, 1)
@@ -224,7 +224,8 @@ class SurFModel(nn.Module):
             u = torch.rand(lambdas.shape).to(device)
             z = -torch.log(u).to(device)
 
-            inter_times = (lambda_diff * history_times[:, -1:] - z) / lambda_sum
+            inter_times = z / (2 * lambda_sum)
+            # inter_times = (lambda_diff * history_times[:, -1:] - z) / lambda_sum
 
             inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
 
@@ -246,7 +247,7 @@ class SurFModel(nn.Module):
             history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).to(device)], dim=1).to(history_types)
             time_deltas = torch.cat([time_deltas, inter_times.to(device)], dim=1).to(time_deltas)
             event_idx += 1
-            print(f"Forecasted event {event_idx} / {forecast_horizon}")
+            print(f"Forecasted event {event_idx-1} / {forecast_horizon}")
         
         event_sequences = [EventSequence(evts) for evts in events]
         
