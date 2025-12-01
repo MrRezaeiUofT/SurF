@@ -45,7 +45,8 @@ def run_enhanced_experiment(config: DictConfig):
         transformer_ff_dim=config['transformer_ff_dim'],
         transformer_layers=config['transformer_layers'],
         transformer_heads=config['transformer_heads'],
-        dropout=config['dropout']
+        dropout=config['dropout'],
+        epsilon=config.get('epsilon', 1e-4)
     )
     
     print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -93,7 +94,8 @@ def run_enhanced_experiment(config: DictConfig):
                 transformer_ff_dim=config['transformer_ff_dim'],
                 transformer_layers=config['transformer_layers'],
                 transformer_heads=config['transformer_heads'],
-                dropout=config['dropout']
+                dropout=config['dropout'],
+                epsilon=config.get('epsilon', 1e-4)
             )
             if os.path.exists(pretrain_path):
                 base_model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))

@@ -18,6 +18,7 @@ class SurFTrainer():
         self.loader = loader
         self.config = config
         self.device = device
+        self.epsilon = config.get('epsilon', 1e-4)
 
         self.results_dir = config['results_dir']
         os.makedirs(self.results_dir, exist_ok=True)
@@ -76,13 +77,13 @@ class SurFTrainer():
     def compute_stabilized_mle_loss_exp(self, intensity: torch.Tensor, event_times: torch.Tensor,
                                         lengths: torch.Tensor, T_obs: float, return_num_points: bool = False):
         """Stabilized MLE loss with better numerical properties"""
-        epsilon = 1e-4
-        intensity = intensity.clamp(min=epsilon)
-        betas = -torch.log(intensity[:, 1:-1] / intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-        betas = torch.cat([betas, intensity[:, -1:]], dim=1) # consider last element of intensity as final beta
-        betas = torch.clamp(torch.abs(betas), min=epsilon) * torch.sign(betas) 
-        betas = torch.where(betas == 0, torch.tensor(epsilon, device=intensity.device), betas)
-        print("Last beta at beginning:", betas[:, -1])
+
+        future_lambdas = torch.gather(intensity, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)
+        betas = -torch.log(intensity[:, 1:-1] / intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=self.epsilon)
+        betas = torch.cat([betas, future_lambdas.unsqueeze(1)], dim=1) # this last element is only used as a dummy here to ensure slopes is the right shape for later computations
+        betas = torch.clamp(torch.abs(betas), min=self.epsilon) * torch.sign(betas) 
+        betas = torch.where(betas == 0, torch.tensor(self.epsilon, device=intensity.device), betas)
+
         intensity = intensity[:, :-1]
         event_times = event_times[:, 1:]
 
@@ -93,12 +94,11 @@ class SurFTrainer():
         betas = betas.squeeze(-1)
 
         # Integral from 0 to t₁
-        first_times = event_times[:, 0].clamp(min=epsilon)
+        first_times = event_times[:, 0].clamp(min=self.epsilon)
         first_lambdas = torch.zeros_like(first_times) + 1  # Take the first intensity to be 1
         first_betas = -torch.log(intensity[:, 0] / first_lambdas) / first_times
-        first_betas = torch.clamp(torch.abs(first_betas), min=epsilon) * torch.sign(first_betas)
-        first_betas = torch.where(first_betas == 0, torch.tensor(epsilon, device=device), first_betas)
-
+        first_betas = torch.clamp(torch.abs(first_betas), min=self.epsilon) * torch.sign(first_betas)
+        first_betas = torch.where(first_betas == 0, torch.tensor(self.epsilon, device=device), first_betas)
         if torch.isnan(first_betas).any():
             print("NaN detected in first_betas computation")
 
@@ -110,59 +110,30 @@ class SurFTrainer():
 
         # Intervals
         if max_len > 1:
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
             
             lambda_i_minus_1 = intensities[:, :-1]
             beta_i_minus_1 = betas[:, :-1]
             integral_term = (lambda_i_minus_1 / beta_i_minus_1) * (1 - torch.exp(-beta_i_minus_1 * inter_times))
-            # print("First term:", lambda_i_minus_1 / beta_i_minus_1[0])
-            # print("Second term:", (1 - torch.exp(-beta_i_minus_1 * inter_times))[0])
-            # print("Integral term:", integral_term[0])
-            # print("Beta i minus 1:", beta_i_minus_1[0])
-            if torch.isnan((lambda_i_minus_1 / beta_i_minus_1).any()):
-                print("NaN detected in interval integral computation part 1")
-            if torch.isnan((torch.exp(-beta_i_minus_1 * inter_times)).any()):
-                print("NaN detected in interval integral computation part 2")
-            if torch.isnan(integral_term).any():
-                print("NaN detected in interval integral_term computation")
+
             interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
             total_integral = total_integral + (integral_term * interval_mask.float()).sum()
         
         # Survival
         last_event_idx = (lengths - 1).clamp(min=0)
-        print("Length stuffL", last_event_idx, betas.shape, intensities.shape, event_times.shape)
         last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1) # these are lambda values at last_times
-        print("last Lambdas:", last_lambdas)
-        last_betas = torch.gather(betas, 1, last_event_idx.unsqueeze(1)).squeeze(1) # these are actually lambda values at T_obs
-        print("Last Betas 1:", last_betas)
-        last_betas = -torch.log(last_betas / last_lambdas) / (T_obs - last_times).clamp(min=epsilon)
-        print("Last Betas 2:", last_betas)
-        last_betas = torch.clamp(torch.abs(last_betas), min=epsilon) * torch.sign(last_betas)
-        print("Last Betas 3:", last_betas)
-        last_betas = torch.where(last_betas == 0, torch.tensor(epsilon, device=device), last_betas)
-        print("Last Betas 4:", last_betas)
-        survival_time = (T_obs - last_times).clamp(min=epsilon)
-        survival_term = ((last_lambdas / last_betas) * (1 - torch.exp(-last_betas * survival_time))).sum()
-        # if torch.isnan(survival_term).any():
-        #     print("NaN detected in survival_term computation")
-        # elif torch.isinf(survival_term).any():
-        #     print("Inf detected in survival_term computation")
-        # if torch.isnan((last_lambdas / last_betas)).any():
-        #     print("NaN detected in survival_term part 1 computation")
-        # elif torch.isinf((last_lambdas / last_betas)).any():
-        #     print("Inf detected in survival_term part 1 computation")
-        # if torch.isnan(torch.exp(-last_betas * survival_time)).any():
-        #     print("NaN detected in survival_term part 2 computation")
-        # elif torch.isinf(torch.exp(-last_betas * survival_time)).any():
-        #     print("Inf detected in survival_term part 2 computation")
-        # elif ((1 - torch.exp(-last_betas * survival_time)) == 0).any():
-        #     print("Zero detected in survival_term part 2 computation")
         
-        # print("Last Lambdas:", last_lambdas)
+        last_betas = -torch.log(future_lambdas / last_lambdas) / (T_obs - last_times).clamp(min=self.epsilon)
+        last_betas = torch.clamp(torch.abs(last_betas), min=self.epsilon) * torch.sign(last_betas)
+        last_betas = torch.where(last_betas == 0, torch.tensor(self.epsilon, device=device), last_betas)
+        
+        survival_time = (T_obs - last_times).clamp(min=self.epsilon)
+        survival_term = ((last_lambdas / last_betas) * (1 - torch.exp(-last_betas * survival_time))).sum()
+        
         # Log-likelihood
         event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
-        log_likelihood = (torch.log(intensities + epsilon) * event_mask.float()).sum()
+        log_likelihood = (torch.log(intensities) * event_mask.float()).sum()
         if torch.isnan(log_likelihood).any() or torch.isinf(log_likelihood).any():
             print("NaN detected in log_likelihood computation")
 
@@ -177,27 +148,24 @@ class SurFTrainer():
         
         return time_nll
 
-    def compute_stabilized_mle_loss_linear(self, intensity: torch.Tensor, event_times: torch.Tensor,
+    def compute_stabilized_mle_loss_linear(self, lambdas: torch.Tensor, event_times: torch.Tensor,
                                     lengths: torch.Tensor, T_obs: float, return_num_points: bool = False):
         """Stabilized MLE loss with better numerical properties"""
-        epsilon = 1e-4
-        slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-        slopes = torch.cat([slopes, intensity[:, -1:]], dim=1) # note that this last element isn't actually a slope; it's used in the computation for slope later in this function
 
-        intensity = intensity[:, :-1]
+        alphas = (lambdas[:, 1:-1] - lambdas[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=self.epsilon)
+        future_lambdas = torch.gather(lambdas, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)
+        alphas = torch.cat([alphas, future_lambdas.unsqueeze(1)], dim=1) # this last element is only used as a dummy here to ensure alphas is the right shape for later computations
+        lambdas = lambdas[:, :-1]
         event_times = event_times[:, 1:]
 
         batch_size, max_len = event_times.shape
         device = event_times.device
         
-        
-        intensities = intensity.squeeze(-1).clamp(min=epsilon, max=100.0)
-        alpha_slopes = slopes.squeeze(-1).clamp(min=-100.0, max=100.0)
-        
+            
         # Integral from 0 to t₁
-        first_times = event_times[:, 0].clamp(min=epsilon)
+        first_times = event_times[:, 0].clamp(min=self.epsilon)
         first_lambdas = torch.zeros_like(first_times)  # Take the first intensity to be 0
-        first_alphas = (intensities[:, 0] - first_lambdas) / first_times
+        first_alphas = (lambdas[:, 0] - first_lambdas) / first_times
         
         first_integral = first_lambdas * first_times + 0.5 * first_alphas * (first_times ** 2)
         first_mask = (lengths > 0).float()
@@ -205,10 +173,10 @@ class SurFTrainer():
         
         # Intervals
         if max_len > 1:
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
             
-            lambda_i_minus_1 = intensities[:, :-1]
-            alpha_i_minus_1 = alpha_slopes[:, :-1]
+            lambda_i_minus_1 = lambdas[:, :-1]
+            alpha_i_minus_1 = alphas[:, :-1]
             
             linear_integral = lambda_i_minus_1 * inter_times
             quadratic_integral = 0.5 * alpha_i_minus_1 * (inter_times ** 2)
@@ -220,9 +188,8 @@ class SurFTrainer():
         # Survival
         last_event_idx = (lengths - 1).clamp(min=0)
         last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = (last_alphas - last_lambdas) / (T_obs - last_times).clamp(min=epsilon)
+        last_lambdas = torch.gather(lambdas, 1, last_event_idx.unsqueeze(1)).squeeze(1)
+        last_alphas = (future_lambdas - last_lambdas) / (T_obs - last_times).clamp(min=self.epsilon)
         
         survival_time = (T_obs - last_times).clamp(min=0.0)
         survival_linear = last_lambdas * survival_time
@@ -231,23 +198,17 @@ class SurFTrainer():
         
         # Log-likelihood
         event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
-        log_likelihood = (torch.log(intensities + epsilon) * event_mask.float()).sum()
+        log_likelihood = (torch.log(lambdas) * event_mask.float()).sum()
         
         num_events = event_mask.sum().item()
         time_nll = (total_integral + survival_term - log_likelihood) / max(num_events, 1)
-
-        # print("Total Integral:", total_integral.item())
-        # print("Survival Term:", survival_term.item())
-        # print("Log Likelihood:", log_likelihood.item())
-        # print("Negative Log Likelihood:", time_nll.item())
-        # print("-"*50 + "\n")
 
         if return_num_points:
             return time_nll, max(num_events, 1)
 
         return time_nll
 
-    def compute_stabilized_matching_loss_exp(self, intensity: torch.Tensor, betas: torch.Tensor, type_logits: torch.Tensor, event_times: torch.Tensor, lengths: torch.Tensor, T_obs: float,
+    def compute_stabilized_matching_loss_exp(self, intensity: torch.Tensor, betas: torch.Tensor, event_times: torch.Tensor, lengths: torch.Tensor, T_obs: float,
                                              return_num_points: bool = False):
 
         """
@@ -262,14 +223,14 @@ class SurFTrainer():
         epsilon = 1e-6
         
         # Clamp intensities and betas for numerical stability
-        intensities = intensity.squeeze(-1).clamp(min=epsilon, max=100.0)
+        intensities = intensity.squeeze(-1).clamp(min=self.epsilon, max=100.0)
         betas = betas.squeeze(-1).clamp(min=-5.0, max=5.0)
         
         # --- 1. Interval Loss (for i=2 to N) ---
         interval_loss = torch.tensor(0.0, device=device)
         if max_len > 1:
             # Compute inter-arrival times
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
             
             # Get intensity and beta from previous event
             lambda_i_minus_1 = intensities[:, :-1]
@@ -313,8 +274,7 @@ class SurFTrainer():
         L = sum (Δz_i - 1)^2 + (Δz_survival)^2
         where Δz_i = λ_{i-1}*τ_i + 0.5*α_{i-1}*τ_i^2
         """
-        epsilon = 1e-4
-        slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
+        slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=self.epsilon)
         slopes = torch.cat([slopes, intensity[:, -1:]], dim=1) # note that this last element isn't actually a slope; it's used in the computation for slope later in this function
 
         intensity = intensity[:, :-1]
@@ -325,14 +285,14 @@ class SurFTrainer():
         
         
         # Clamp intensities and slopes for numerical stability
-        intensities = intensity.squeeze(-1).clamp(min=epsilon, max=100.0)
+        intensities = intensity.squeeze(-1).clamp(min=self.epsilon, max=100.0)
         alpha_slopes = slopes.squeeze(-1).clamp(min=-5.0, max=5.0)
         
         # --- 1. Interval Loss (for i=2 to N) ---
         interval_loss = torch.tensor(0.0, device=device)
         if max_len > 1:
             # Compute inter-arrival times
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=epsilon)
+            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
             
             # Get intensity and slope from previous event
             lambda_i_minus_1 = intensities[:, :-1]
@@ -354,7 +314,7 @@ class SurFTrainer():
         last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
         last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = (last_alphas - last_lambdas) / (T_obs - last_times).clamp(min=epsilon)
+        last_alphas = (last_alphas - last_lambdas) / (T_obs - last_times).clamp(min=self.epsilon)
         
         # Compute survival period duration
         survival_time = (T_obs - last_times).clamp(min=0.0)
@@ -414,13 +374,13 @@ class SurFTrainer():
             event_times: Tensor of shape (batch_size, max_len) with true event times
             mask: Tensor of shape (batch_size, max_len) indicating valid events
         """
-        epsilon = 1e-4
+
         batch_size, max_len = event_times.shape
         device = event_times.device
 
-        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
 
-        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)
+        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)
 
         lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
 
@@ -431,7 +391,7 @@ class SurFTrainer():
 
         inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
 
-        inter_times = torch.clamp(inter_times, epsilon, None)
+        inter_times = torch.clamp(inter_times, self.epsilon, None)
 
         pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
         
@@ -455,13 +415,11 @@ class SurFTrainer():
             event_times: Tensor of shape (batch_size, max_len) with true event times
             mask: Tensor of shape (batch_size, max_len) indicating valid events
         """
-        epsilon = 1e-4
         batch_size, max_len = event_times.shape
         device = event_times.device
 
-        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
-
-        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
+        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)
 
         lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
 
@@ -472,7 +430,7 @@ class SurFTrainer():
 
         inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
 
-        inter_times = torch.clamp(inter_times, epsilon, None)
+        inter_times = torch.clamp(inter_times, self.epsilon, None)
 
         pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
         
@@ -496,10 +454,45 @@ class SurFTrainer():
             event_times: Tensor of shape (batch_size, max_len) with true event times
             mask: Tensor of shape (batch_size, max_len) indicating valid events
         """
-        epsilon = 1e-4
         device = event_times.device
 
-        lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
+
+        u = torch.rand(lambdas[:, :-1].shape).to(device)
+        z = -torch.log(u).to(device)
+
+        inter_times_numerator =(z * torch.log(lambdas[:, 1:] / lambdas[:, :-1]))
+        inter_times_denominator = -lambdas[:, :-1] * (1 - lambdas[:, 1:] / lambdas[:, :-1])
+        inter_times = inter_times_numerator / inter_times_denominator.clamp(min=self.epsilon)
+
+        inter_times = torch.clamp(inter_times, self.epsilon, None)
+
+        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
+        
+        time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
+
+        if return_mae:
+            mae_loss = F.l1_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])        
+            if return_num_points:
+                return time_loss, mae_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss, mae_loss
+        else:
+            if return_num_points:
+                return time_loss, torch.sum(mask[:, 1:]).item()
+            return time_loss
+        
+
+    def compute_matching_forecasting_loss_exp(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
+        """
+        Compute forecasting loss using negative log-likelihood for exponential distribution
+        Args:
+            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
+            event_times: Tensor of shape (batch_size, max_len) with true event times
+            mask: Tensor of shape (batch_size, max_len) indicating valid events
+        """
+        device = event_times.device
+
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
 
         lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
 
@@ -512,7 +505,7 @@ class SurFTrainer():
 
         inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
 
-        inter_times = torch.clamp(inter_times, epsilon, None)
+        inter_times = torch.clamp(inter_times, self.epsilon, None)
 
         pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
         
@@ -531,7 +524,7 @@ class SurFTrainer():
     
     def pretrain_epoch(self, batch_size: int, mask_prob: float = 0.15):
         """Pre-training epoch"""
-        epsilon = 1e-4
+
         self.model.train()
         
         combined_data = self.loader.get_combined_data('train')
@@ -587,7 +580,7 @@ class SurFTrainer():
             )
 
             
-            intensity = intensity.squeeze(-1)
+            intensity = intensity.clamp(min=self.epsilon).squeeze(-1)
 
             if self.config.get('lambda_func_form', 'linear') == 'linear':
                 
@@ -600,18 +593,8 @@ class SurFTrainer():
                         intensity, event_times, lengths, T_obs
                     )
             elif self.config.get('lambda_func_form', 'linear') == 'exp':
-                intensity = torch.clamp(intensity, min=epsilon)
-                betas = -torch.log(intensity[:, 1:-1] / intensity[:, :-2].clamp(min=epsilon)) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-                betas = torch.cat([betas, intensity[:, -1:]], dim=1) # consider last element of intensity as final beta
-                # Compute losses
-                # if loss_type == 'matching':
-                #     time_loss = self.compute_stabilized_matching_loss_exp(
-                #         intensity[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
-                #     )
-                # else:
-                #     time_loss = self.compute_stabilized_mle_loss_exp(
-                #         intensity[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
-                #     )
+                intensity = torch.clamp(intensity, min=self.epsilon)
+
                 if loss_type == 'matching':
                     time_loss = self.compute_stabilized_matching_loss_exp(
                         intensity, event_times, lengths, T_obs
@@ -620,11 +603,6 @@ class SurFTrainer():
                     time_loss = self.compute_stabilized_mle_loss_exp(
                         intensity, event_times, lengths, T_obs
                     )
-
-            
-            # recon_loss = self.compute_masked_reconstruction_loss(
-            #     recon_outputs, event_times, event_types, mask_positions
-            # )
 
             type_loss = self.compute_type_loss(
                 type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
@@ -640,7 +618,14 @@ class SurFTrainer():
                         intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
                 ) 
             elif self.config.get('lambda_func_form', 'linear') == 'exp':
-                forecast_loss = torch.tensor(0.0, device=self.device)  # Placeholder for exp case
+                if loss_type == 'matching':
+                    forecast_loss = self.compute_matching_forecasting_loss_exp(
+                        intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+                    )
+                else:
+                    forecast_loss = self.compute_mle_forecasting_loss_exp(
+                        intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+                ) 
             
             forecast_weight = self.config.get('forecast_loss_weight', 1.0)
             type_weight = self.config.get('type_loss_weight', 1.0)
@@ -805,7 +790,7 @@ class SurFTrainer():
 
     def finetune_epoch(self, domain_name: str, batch_size: int):
         """Fine-tuning epoch"""
-        epsilon = 1e-4
+
         self.model.train()
         
         domain_data = self.loader.get_domain_data(domain_name, 'train')
@@ -832,16 +817,6 @@ class SurFTrainer():
                 continue
             
             event_times, inter_event_times, event_types, lengths, T_obs, domain_ids, eos_mask_positions = batch_data
-
-            # event_times = event_times.to(self.device)
-            # inter_event_times = inter_event_times.to(self.device)
-            # event_types = event_types.to(self.device)
-            # domain_ids = domain_ids.to(self.device)
-            # lengths = lengths.to(self.device)
-            # T_obs = T_obs.to(self.device)
-            # eos_mask_positions = eos_mask_positions.to(self.device)
-
-            # event_times, event_types, lengths, T_obs, domain_ids = batch_data
             
             self.optimizer.zero_grad(set_to_none=True)
             
@@ -850,9 +825,7 @@ class SurFTrainer():
                 event_times.unsqueeze(-1), inter_event_times.unsqueeze(-1), event_types, causal_mask, eos_mask_positions
             )
 
-            intensity = intensity.squeeze(-1)
-            slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-            slopes = torch.cat([slopes, intensity[:, -1:]], dim=1)
+            intensity = intensity.squeeze(-1).clamp(min=self.epsilon)
             
             # Compute loss
             if self.config.get('lambda_func_form', 'linear') == 'linear':
@@ -866,17 +839,14 @@ class SurFTrainer():
                         intensity, event_times, lengths, T_obs
                     )
             elif self.config.get('lambda_func_form', 'linear') == 'exp':
-                intensity = torch.clamp(intensity, min=epsilon)
-                betas = -torch.log(intensity[:, 1:-1] / intensity[:, :-2].clamp(min=epsilon)) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-                betas = torch.cat([betas, intensity[:, -1:]], dim=1) # consider last element of intensity as final beta
                 # Compute losses
                 if loss_type == 'matching':
-                    time_loss = self.compute_stabilized_matching_loss_exp(
-                        intensity[:, :-1], betas, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
+                    time_loss = self.compute_stabilized_mle_loss_exp(
+                        intensity, event_times, lengths, T_obs
                     )
                 else:
                     time_loss = self.compute_stabilized_mle_loss_exp(
-                        intensity[:, :-1], betas, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs
+                        intensity, event_times, lengths, T_obs
                     )
 
             type_loss = self.compute_type_loss(
@@ -1053,7 +1023,7 @@ class SurFTrainer():
 
     def evaluate(self, domains: List[str], split: str = 'test', batch_size: int = 32):
         """Comprehensive evaluation"""
-        epsilon = 1e-4
+
         self.model.eval()
 
         all_data = []
@@ -1096,9 +1066,7 @@ class SurFTrainer():
                 event_times.unsqueeze(-1), inter_event_times.unsqueeze(-1), event_types, causal_mask, eos_mask_positions
                 )
 
-                intensity = intensity.squeeze(-1)
-                slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-                slopes = torch.cat([slopes, intensity[:, -1:]], dim=1)
+                intensity = intensity.squeeze(-1).clamp(min=self.epsilon)
 
                 # Compute loss
                 if self.config.get('lambda_func_form', 'linear') == 'linear':
@@ -1112,17 +1080,14 @@ class SurFTrainer():
                             intensity, event_times, lengths, T_obs, return_num_points=True
                         )
                 elif self.config.get('lambda_func_form', 'linear') == 'exp':
-                    intensity = torch.clamp(intensity, min=epsilon)
-                    betas = -torch.log(intensity[:, 1:-1] / intensity[:, :-2].clamp(min=epsilon)) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=epsilon)
-                    betas = torch.cat([betas, intensity[:, -1:]], dim=1) # consider last element of intensity as final beta
                     # Compute losses
                     if loss_type == 'matching':
-                        time_loss, num_time_events = self.compute_stabilized_matching_loss_exp(
-                            intensity[:, :-1], betas, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs, return_num_points=True
+                        time_loss, num_time_events = self.compute_stabilized_mle_loss_exp(
+                            intensity, event_times, lengths, T_obs, return_num_points=True
                         )
                     else:
                         time_loss, num_time_events = self.compute_stabilized_mle_loss_exp(
-                            intensity[:, :-1], betas, type_logits[:, :-1], event_times[:, 1:], event_types[:, 1:], lengths, T_obs, return_num_points=True
+                            intensity, event_times, lengths, T_obs, return_num_points=True
                         )
 
                 type_loss, type_accuracy, num_type_events = self.compute_type_loss(
@@ -1139,23 +1104,23 @@ class SurFTrainer():
                             intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True, return_mae=True
                         )
                 elif self.config.get('lambda_func_form', 'linear') == 'exp':
-                    forecast_loss = torch.tensor(0.0, device=self.device)  # Placeholder for exp case
-                    num_forecast_events = 1 # Dummy value
+                    forecast_loss, mae_loss, num_forecast_events = self.compute_mle_forecasting_loss_exp(
+                            intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float(), return_num_points=True, return_mae=True
+                        )
 
                 total_loss = time_loss + self.config.get("forecast_loss_weight", 1.0) * forecast_loss + self.config.get("type_loss_weight", 1.0) * type_loss
 
-                if not (torch.isnan(total_loss) or torch.isinf(total_loss)):
-                    forecast_losses.append(forecast_loss.item() * num_forecast_events)
-                    type_accuracies.append(type_accuracy.item() * num_type_events)
-                    time_losses.append(time_loss.item() * num_time_events)
-                    mae_losses.append(mae_loss.item() * num_forecast_events)
-                    type_losses.append(type_loss.item() * num_type_events)
+                forecast_losses.append(forecast_loss.item() * num_forecast_events)
+                type_accuracies.append(type_accuracy.item() * num_type_events)
+                time_losses.append(time_loss.item() * num_time_events)
+                mae_losses.append(mae_loss.item() * num_forecast_events)
+                type_losses.append(type_loss.item() * num_type_events)
 
-                    num_time_losses.append(num_time_events)
-                    num_type_accuracies.append(num_type_events)
-                    num_forecast_losses.append(num_forecast_events)
-                    num_type_losses.append(num_type_events)
-                    num_batches += 1
+                num_time_losses.append(num_time_events)
+                num_type_accuracies.append(num_type_events)
+                num_forecast_losses.append(num_forecast_events)
+                num_type_losses.append(num_type_events)
+                num_batches += 1
                 
                 tqdm.set_postfix(pbar, {
                     'dev_total_loss': total_loss.item(),

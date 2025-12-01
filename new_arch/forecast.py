@@ -286,7 +286,8 @@ def main(cfg):
         transformer_ff_dim=train_cfg['transformer_ff_dim'],
         transformer_layers=train_cfg['transformer_layers'],
         transformer_heads=train_cfg['transformer_heads'],
-        dropout=train_cfg['dropout']
+        dropout=train_cfg['dropout'],
+        epsilon=train_cfg.get('epsilon', 1e-4)
     ).to(device)
 
     state_dict = torch.load(os.path.join(eval_cfg['train_path'], eval_cfg['model_name']), map_location=device)
@@ -357,7 +358,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_v4",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_v5",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },

@@ -29,8 +29,10 @@ class SurFModel(nn.Module):
                  transformer_ff_dim: int,
                  transformer_layers: int = 6,
                  transformer_heads: int = 8,
-                 dropout: float = 0.1,):
+                 dropout: float = 0.1,
+                 epsilon: float = 1e-4):
         super(SurFModel, self).__init__()
+        self.epsilon = epsilon
         
         # Type embedding
 
@@ -180,7 +182,6 @@ class SurFModel(nn.Module):
     @torch.no_grad()
     def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int) -> List[EventSequence]:
         # Assumption: All context sequences have the same length and are from the same domain
-        epsilon = 1e-4
         self.eval()
         device = next(self.parameters()).device
 
@@ -215,9 +216,9 @@ class SurFModel(nn.Module):
             type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1))
             next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size,)
 
-            lambdas = lambdas.squeeze(-1).clamp(min=epsilon)  # (batch_size, max_len)
+            lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
 
-            lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=epsilon)[:, -1:]  # (batch_size, 1)
+            lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)[:, -1:]  # (batch_size, 1)
     
             lambdas = lambdas[:, -1:]  # (batch_size, 1)
 
@@ -229,7 +230,7 @@ class SurFModel(nn.Module):
 
             inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
 
-            inter_times = torch.clamp(inter_times, epsilon, None)
+            inter_times = torch.clamp(inter_times, self.epsilon, None)
 
             next_times = history_times[:, -1:] + inter_times # (batch_size, max_len-1)
 

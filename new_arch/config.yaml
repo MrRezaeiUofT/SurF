@@ -1,5 +1,5 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_exp
 domains:
   - taxi
   - stackoverflow
@@ -21,12 +21,12 @@ finetune_epochs: 50
 finetune_lr: 0.0001
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
-lambda_func_form: linear  # options: exp, linear
+lambda_func_form: exp  # options: exp, linear
 finetune_patience: 10
 finetune_early_stopping_min_epochs: 10
 pretrain_early_stopping_min_epochs: 10
 pretrain_patience: 10
-perform_early_stopping: false
+perform_early_stopping: true
 
 batch_size: 256
 weight_decay: 0.00002
@@ -35,5 +35,7 @@ forecast_loss_weight: 1
 mask_prob: 0.0
 device: cuda
 random_seed: 42
-pretrain: false
+pretrain: true
 finetune: true
+
+epsilon: 1e-4

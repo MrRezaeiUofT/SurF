@@ -1,6 +1,6 @@
 base_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/
 
-hp_opt_dir: ${base_path}/new_surf_hp_opt/
+hp_opt_dir: ${base_path}/new_surf_hp_opt_v2/
 study_name: "new_surf_study"
 n_trials: 100
 n_jobs: 1
