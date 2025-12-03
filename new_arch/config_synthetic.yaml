@@ -1,0 +1,61 @@
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_synthetic
+domains:
+  - domain_name: periodic
+    num_sequences: 400
+    pattern_type: periodic
+    num_event_types: 3
+    duration: 10.0
+  # - domain_name: bursty
+  #   num_sequences: 400
+  #   pattern_type: bursty
+  #   num_event_types: 3
+  #   duration: 10.0
+  # - domain_name: decay
+  #   num_sequences: 400
+  #   pattern_type: decay
+  #   num_event_types: 3
+  #   duration: 10.0
+  # - domain_name: accel
+  #   num_sequences: 400
+  #   pattern_type: accel
+  #   num_event_types: 3
+  #   duration: 10.0
+  # - domain_name: poisson
+  #   num_sequences: 400
+  #   pattern_type: poisson
+  #   num_event_types: 3
+  #   duration: 10.0
+      
+
+time_embedding_dim: 64
+type_embedding_dim: 64
+pred_net_hidden_dim: 128
+transformer_ff_dim: 256
+transformer_layers: 4
+transformer_heads: 8
+dropout: 0.1
+
+pretrain_epochs: 2
+pretrain_lr: 0.00036
+finetune_epochs: 2
+finetune_lr: 0.0001
+freeze_foundation: false
+loss_type: mle  # options: mle, matching
+lambda_func_form: linear  # options: exp, linear
+finetune_patience: 10
+finetune_early_stopping_min_epochs: 10
+pretrain_early_stopping_min_epochs: 10
+pretrain_patience: 10
+perform_early_stopping: true
+
+batch_size: 256
+weight_decay: 0.00002
+type_loss_weight: 1
+forecast_loss_weight: 1
+mask_prob: 0.0
+device: cpu
+random_seed: 42
+pretrain: true
+finetune: true
+
+epsilon: 1e-4
