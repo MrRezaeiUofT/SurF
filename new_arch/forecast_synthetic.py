@@ -8,6 +8,7 @@ import numpy as np
 import os
 import traceback
 from copy import deepcopy
+from omegaconf import DictConfig, OmegaConf
 
 def evaluate_forecasting_separately(context_seqs: List[EventSequence],
                         gt_seqs: List[EventSequence], 
@@ -260,12 +261,12 @@ def main(cfg):
     print(f"Using device: {device}")
 
     data_loader =  MultiDomainTPPDataLoader(
-        train_cfg['data_dir'], device, train_cfg['random_seed']
+        device=device, random_seed=train_cfg['random_seed']
     )
 
     num_sequences = eval_cfg['num_sequences']
     for domain in train_cfg['domains']:
-        data_loader.load_domain_synthetic(domain)
+        data_loader.load_domain_synthetic(OmegaConf.create(domain))
 
     sequences = data_loader.get_domain_data(eval_cfg['dataset_name'], 'test')
 
@@ -402,14 +403,16 @@ if __name__ == "__main__":
     }
 
     # first, forecast using the pretrained model
+    with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
+            train_cfg = json.load(f)
+    
+    train_domains = [domain_cfg['domain_name'] for domain_cfg in train_cfg['domains']]
+
     for dataset, dataset_cfg in cfg['eval_domains'].items():
         print("\n\n==============================")
         print(f"Evaluating for pretrained model on dataset: {dataset}")
 
-        with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
-            train_cfg = json.load(f)
-
-        if dataset not in train_cfg['domains']:
+        if dataset not in train_domains:
             print(f"Skipping dataset {dataset} as it was not in training domains.")
             continue
         
@@ -445,7 +448,7 @@ if __name__ == "__main__":
         with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
             train_cfg = json.load(f)
 
-        if dataset not in train_cfg['domains']:
+        if dataset not in train_domains:
             print(f"Skipping dataset {dataset} as it was not in training domains.")
             continue
         
