@@ -1,0 +1,44 @@
+data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_quantized
+domains:
+  - taxi
+  - stackoverflow
+  - retweet
+  - earthquake
+  - amazon
+
+time_embedding_dim: 64
+type_embedding_dim: 64
+pred_net_hidden_dim: 128
+transformer_ff_dim: 256
+num_codebook_embeddings: 512
+codebook_dim: 64
+transformer_layers: 4
+transformer_heads: 8
+dropout: 0.1
+
+pretrain_epochs: 50
+pretrain_lr: 0.00036
+finetune_epochs: 50
+finetune_lr: 0.0001
+freeze_foundation: false
+loss_type: mle  # options: mle, matching
+lambda_func_form: linear  # options: exp, linear
+finetune_patience: 10
+finetune_early_stopping_min_epochs: 10
+pretrain_early_stopping_min_epochs: 10
+pretrain_patience: 10
+perform_early_stopping: true
+
+batch_size: 256
+weight_decay: 0.00002
+type_loss_weight: 1
+forecast_loss_weight: 1
+vq_loss_weight: 1
+mask_prob: 0.0
+device: cuda
+random_seed: 42
+pretrain: true
+finetune: true
+
+epsilon: 1e-4

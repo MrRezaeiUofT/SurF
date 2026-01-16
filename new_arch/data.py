@@ -363,11 +363,18 @@ class MultiDomainTPPDataLoader:
             print(f"Error parsing sequence: {e}")
             return EventSequence([], domain=domain)
     
-    def get_combined_data(self, split: str = 'train'):
+    def get_combined_data(self, split: str = 'train', return_domain_wise: bool = False):
         combined = []
+        if return_domain_wise:
+            domain_wise = {}
         for domain_name in self.domain_data:
             combined.extend(self.domain_data[domain_name][split])
-        return combined
+            if return_domain_wise:
+                domain_wise[domain_name] = self.domain_data[domain_name][split]
+        if return_domain_wise:
+            return combined, domain_wise
+        else:
+            return combined
     
     def get_domain_data(self, domain_name: str, split: str = 'train'):
         return self.domain_data[domain_name][split]

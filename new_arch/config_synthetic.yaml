@@ -5,26 +5,27 @@ domains:
     pattern_type: periodic
     num_event_types: 3
     duration: 10.0
-  # - domain_name: bursty
-  #   num_sequences: 400
-  #   pattern_type: bursty
-  #   num_event_types: 3
-  #   duration: 10.0
-  # - domain_name: decay
-  #   num_sequences: 400
-  #   pattern_type: decay
-  #   num_event_types: 3
-  #   duration: 10.0
-  # - domain_name: accel
-  #   num_sequences: 400
-  #   pattern_type: accel
-  #   num_event_types: 3
-  #   duration: 10.0
-  # - domain_name: poisson
-  #   num_sequences: 400
-  #   pattern_type: poisson
-  #   num_event_types: 3
-  #   duration: 10.0
+  - domain_name: bursty
+    num_sequences: 400
+    pattern_type: bursty
+    num_event_types: 3
+    duration: 10.0
+  - domain_name: decay
+    num_sequences: 400
+    pattern_type: decay
+    num_event_types: 3
+    duration: 10.0
+  - domain_name: accel
+    num_sequences: 400
+    pattern_type: accel
+    num_event_types: 3
+    duration: 10.0
+  - domain_name: poisson
+    num_sequences: 400
+    pattern_type: poisson
+    num_event_types: 3
+    duration: 10.0
+  
       
 
 time_embedding_dim: 64

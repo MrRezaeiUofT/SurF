@@ -679,7 +679,7 @@ AttNHP_train:
     model_id: AttNHP # model name
     base_dir: './tpp_results/attnhp/retweet'
   trainer_config:
-    batch_size: 1024
+    batch_size: 512
     max_epoch: 200
     shuffle: False
     optimizer: adam
@@ -707,6 +707,35 @@ AttNHP_train:
       dtime_max: 5
       num_step_gen: 1
 
+AttNHP_eval:
+  base_config:
+    stage: eval
+    backend: torch
+    dataset_id: retweet
+    runner_id: std_tpp
+    model_id: AttNHP # model name
+    base_dir: './tpp_results/attnhp/retweet'
+  trainer_config:
+    batch_size: 1024
+    max_epoch: 1
+  model_config:
+    hidden_size: 16
+    time_emb_size: 4
+    num_layers: 2
+    num_heads: 2
+    mc_num_sample_per_step: 20
+    loss_integral_num_sample_per_step: 20
+    use_ln: False
+    pretrained_model_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/tpp_results/attnhp/retweet/3402042_23456247631936_251214-005720/models/saved_model
+    thinning:
+      num_seq: 10
+      num_sample: 1
+      num_exp: 50 # number of i.i.d. Exp(intensity_bound) draws at one time in thinning algorithm
+      look_ahead_time: 10
+      patience_counter: 5 # the maximum iteration used in adaptive thinning
+      over_sample_rate: 5
+      num_samples_boundary: 5
+      dtime_max: 5
 
 AttNHP_gen:
   base_config:
@@ -750,7 +779,7 @@ S2P2_train:
     model_id: S2P2
     base_dir: './tpp_results/s2p2/retweet'
   trainer_config:
-    batch_size: 1024
+    batch_size: 512
     max_epoch: 300
     shuffle: True
     optimizer: adam

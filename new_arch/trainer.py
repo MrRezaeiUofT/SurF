@@ -5,10 +5,10 @@ import time
 import torch
 import hydra
 import torch.nn.functional as F
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 import numpy as np
 import torch.optim as optim
-from data import MultiDomainTPPDataLoader, EventSequence
+from data import MultiDomainTPPDataLoader
 from tqdm import tqdm
 from typing import Tuple, List, Dict, Any
 

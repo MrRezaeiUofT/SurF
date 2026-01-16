@@ -49,6 +49,7 @@ class SurFModel(nn.Module):
         )
 
         d_time = time_embedding_dim // 2
+        self.dtime = d_time
         self.inter_time_embedding = nn.Sequential(
             nn.Linear(1, d_time * 2),
             nn.LayerNorm(d_time * 2),
@@ -63,6 +64,7 @@ class SurFModel(nn.Module):
         # Transformer Encoder Layers
 
         d_model = time_embedding_dim + type_embedding_dim + d_time
+        self.d_model = d_model
 
         transformer_encoder_layer = nn.TransformerEncoderLayer(
             d_model=d_model, 
