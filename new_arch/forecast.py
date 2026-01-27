@@ -265,7 +265,9 @@ def main(cfg):
 
     num_sequences = eval_cfg['num_sequences']
     for domain in train_cfg['domains']:
-        data_loader.load_domain(domain)
+        if not data_loader.load_domain(domain):
+            print(f"Problem loading domain {domain}. Exiting")
+            return
 
     sequences = data_loader.get_domain_data(eval_cfg['dataset_name'], 'test')
 
@@ -358,7 +360,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/new_surf_results_v5",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_test/tiny",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },

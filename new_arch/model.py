@@ -71,7 +71,8 @@ class SurFModel(nn.Module):
             nhead=transformer_heads,
             dim_feedforward=transformer_ff_dim,
             dropout=dropout,
-            batch_first=True
+            batch_first=True,
+            norm_first=True
         )
 
         self.transformer_encoder = nn.TransformerEncoder(
@@ -255,6 +256,17 @@ class SurFModel(nn.Module):
         event_sequences = [EventSequence(evts) for evts in events]
         
         return event_sequences
+    
+    def init_weights(self, type='kaiming'):
+        """Initialize model weights"""
+        for name, param in self.named_parameters():
+            if 'weight' in name and param.dim() > 1:
+                if type == 'kaiming':
+                    nn.init.kaiming_normal_(param)
+                elif type == 'xavier':
+                    nn.init.xavier_normal_(param)
+            elif 'bias' in name:
+                nn.init.constant_(param, 0.0)
 
             ###############################################################
             

@@ -18,7 +18,7 @@ def run_enhanced_experiment(config: DictConfig):
     print("="*80)
     
     # Initialize
-    loader = MultiDomainTPPDataLoader(config['data_dir'], config['device'], config['random_seed'])
+    loader = MultiDomainTPPDataLoader(config['data_dir'], config['device'], config['random_seed'], config.get("dataset_fraction", 1.0))
     
     # Load domains
     loaded_domains = []
@@ -57,7 +57,8 @@ def run_enhanced_experiment(config: DictConfig):
     # Pre-train
     if config.get('pretrain', True):
         trainer.pretrain(config['pretrain_epochs'], config['batch_size'], config['pretrain_lr'], config['pretrain_patience'],
-                         config['pretrain_early_stopping_min_epochs'], perform_early_stopping=config.get('perform_early_stopping', False))
+                         config['pretrain_early_stopping_min_epochs'], perform_early_stopping=config.get('pretrain_perform_early_stopping', False),
+                        min_lr=config['pretrain_min_lr'])
     
     # Evaluate baseline
 
@@ -108,12 +109,18 @@ def run_enhanced_experiment(config: DictConfig):
                 config['batch_size'],
                 config['finetune_lr'],
                 config['finetune_patience'],
+                config['finetune_early_stopping_min_epochs'],
+                config['finetune_perform_early_stopping'],
+                config['finetune_warmup_start_factor'],
+                config['finetune_warmup_end_factor'],
+                config['finetune_warmup_total_iters'],
+                config['finetune_min_lr']
             )
             
             # Load best and test
             finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
             if os.path.exists(finetuned_path):
-                model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
+                base_model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
             
             test_metrics = finetune_trainer.evaluate([domain_name], 'test', config['batch_size'])
             

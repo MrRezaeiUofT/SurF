@@ -5,6 +5,7 @@ from typing import List, Dict
 import warnings
 from omegaconf import DictConfig
 import numpy as np
+import random
 
 warnings.filterwarnings('ignore')
 
@@ -178,7 +179,7 @@ class MultiTypeSequenceGenerator:
 class MultiDomainTPPDataLoader:
     """Multi-domain data loader"""
     
-    def __init__(self, data_dir: str = None, device: str = 'cpu', random_seed: int = 42):
+    def __init__(self, data_dir: str = None, device: str = 'cpu', random_seed: int = 42, dataset_fraction: float = 1.0):
         self.data_dir = data_dir
         self.device = device
         self.random_seed = random_seed
@@ -188,6 +189,7 @@ class MultiDomainTPPDataLoader:
         self.domains = {}
         self.starting_type_index_per_domain = {}
         self.max_seq_length = 0
+        self.dataset_fraction = dataset_fraction
 
         self.synthetic_data_domains = {
             'periodic': PeriodicIntensity,
@@ -238,6 +240,14 @@ class MultiDomainTPPDataLoader:
             train_seqs = [s for s in train_seqs if s.length > 1]
             dev_seqs = [s for s in dev_seqs if s.length > 1]
             test_seqs = [s for s in test_seqs if s.length > 1]
+
+            train_indices = random.sample(range(0, len(train_seqs)), int(len(train_seqs) * self.dataset_fraction))
+            dev_indices = random.sample(range(0, len(dev_seqs)), int(len(dev_seqs) * self.dataset_fraction))
+            test_indices = random.sample(range(0, len(test_seqs)), int(len(test_seqs) * self.dataset_fraction))
+
+            train_seqs = [train_seqs[i] for i in train_indices]
+            dev_seqs = [dev_seqs[i] for i in dev_indices]
+            test_seqs = [test_seqs[i] for i in test_indices]
 
             self.max_seq_length = max(self.max_seq_length, 
                                       max((s.length for s in train_seqs), default=0),

@@ -8,12 +8,14 @@ import torch.nn.functional as F
 from omegaconf import OmegaConf
 import numpy as np
 import torch.optim as optim
+from torch.optim.lr_scheduler import SequentialLR, LambdaLR, CosineAnnealingLR
 from data import MultiDomainTPPDataLoader
 from tqdm import tqdm
 from typing import Tuple, List, Dict, Any
 
 class SurFTrainer():
-    def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict):
+    def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict,
+                 setup_logging: bool = True, weight_init: str = 'kaiming'):
         self.model = model.to(device)
         self.loader = loader
         self.config = config
@@ -41,8 +43,11 @@ class SurFTrainer():
             'finetune': {}
         }
         
-        self.setup_logging()
+        if setup_logging:
+            self.setup_logging()
 
+        self.model.init_weights(type=weight_init)
+        
     def setup_logging(self):
         import logging
         
@@ -423,7 +428,7 @@ class SurFTrainer():
 
         lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
 
-        u = torch.rand(lambdas.shape).to(device)
+        u = torch.rand(lambdas.shape).clamp(min=1e-6).to(device)
         z = -torch.log(u).to(device)
 
         inter_times = z / (2 * lambda_sum)
@@ -645,8 +650,14 @@ class SurFTrainer():
             
             # Backward
             combined_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            orig_grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
+
+            # get name of params with 3 biggest grad norms
+
+            grad_norms = [(name, param.grad.norm().item()) for name, param in self.model.named_parameters() if param.grad is not None]
+            grad_norms.sort(key=lambda x: x[1], reverse=True)
+            top_3_grads = grad_norms[:3]
 
             total_time_loss += time_loss.item()
             total_type_loss += type_loss.item()
@@ -659,6 +670,8 @@ class SurFTrainer():
                 'time_loss': time_loss.item(),
                 'type_loss': type_loss.item(),
                 'forecast_loss': forecast_loss.item(),
+                'orig_grad_norm': orig_grad_norm.item(),
+                'top_3_grads': top_3_grads
             })
             
             # Log batch metrics
@@ -680,24 +693,28 @@ class SurFTrainer():
 
     
     def pretrain(self, num_epochs: int, batch_size: int, learning_rate: float, patience: int = 10, early_stopping_min_epochs: int = 10,
-                  model_save_name:str = 'pretrained_foundation.pth', perform_early_stopping: bool = False):
+                  model_save_name:str = 'pretrained_foundation.pth', perform_early_stopping: bool = False, min_lr = 1e-6):
         """Multi-domain pre-training with detailed tracking"""
         self.logger.info("\n" + "="*80)
         self.logger.info("PHASE 1: MULTI-DOMAIN PRE-TRAINING")
         self.logger.info("="*80)
         
         # self.model.unfreeze_all()
-        self.optimizer = optim.AdamW(
+        # self.optimizer = optim.AdamW(
+        #     self.model.parameters(), 
+        #     lr=learning_rate,
+        #     weight_decay=self.config.get('weight_decay', 1e-4)
+        # )
+        self.optimizer = optim.Adam(
             self.model.parameters(), 
             lr=learning_rate,
-            weight_decay=self.config.get('weight_decay', 1e-4)
         )
         
         # self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
         #     self.optimizer, T_0=10, T_mult=2
         # )
         self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer, T_max=num_epochs, eta_min=1e-6
+            self.optimizer, T_max=num_epochs, eta_min=min_lr
         )
         
         best_loss = float('inf')
@@ -912,7 +929,10 @@ class SurFTrainer():
 
 
     def finetune_on_domain(self, domain_name: str, num_epochs: int, batch_size: int,
-                          learning_rate: float, patience: int = 10):
+                          learning_rate: float, patience: int = 10,
+                           early_stopping_min_epochs: int = 10, perform_early_stopping: bool = False,
+                           warmup_start_factor: float = 0.1, warmup_end_factor: float = 1.0, 
+                           warmup_total_iters: int = 5, min_lr: float = 1e-6):
         """Fine-tune with comprehensive tracking"""
         self.logger.info(f"\n{'='*80}")
         self.logger.info(f"PHASE 2: FINE-TUNING ON {domain_name.upper()}")
@@ -934,10 +954,26 @@ class SurFTrainer():
         self.optimizer = optim.AdamW(trainable_params, lr=learning_rate,
                                     weight_decay=self.config.get('weight_decay', 1e-4))
         
-        # self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer, T_0=5, T_mult=2)
-        self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer, T_max=num_epochs, eta_min=1e-6
+        warmup_scheduler = LambdaLR(self.optimizer, 
+                                    lr_lambda = lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor,
+                                    last_epoch=warmup_total_iters)
+
+        main_scheduler = CosineAnnealingLR(
+            self.optimizer,
+            T_max=num_epochs,          # Decay for remaining 70 epochs
+            eta_min=min_lr       # Minimum LR
         )
+
+        self.scheduler = SequentialLR(
+            self.optimizer,
+            schedulers=[warmup_scheduler, main_scheduler],
+            milestones=[5]     # Switch at epoch 5
+        )
+        
+        # self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer, T_0=5, T_mult=2)
+        # self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        #     self.optimizer, T_max=num_epochs, eta_min=1e-6
+        # )
         # Initialize domain history
         self.training_history['finetune'][domain_name] = {
             'epochs': [],
@@ -998,7 +1034,7 @@ class SurFTrainer():
                     f"RMSE: {dev_metrics['time_rmse']:.4f} | Time: {epoch_time:.2f}s"
                 )
             
-            if patience_counter >= patience:
+            if patience_counter >= patience and epoch >= early_stopping_min_epochs and perform_early_stopping:
                 self.logger.info(f"Early stopping at epoch {epoch}")
                 break
         
@@ -1150,3 +1186,117 @@ class SurFTrainer():
             'num_predictions': len(all_data)
         }
     
+
+    def record_one_training_batch_memory(self, batch_size: int = 32):
+        self.model.train()
+
+        self.optimizer = optim.AdamW(
+            self.model.parameters(), 
+            lr=self.config['pretrain_lr'],
+            weight_decay=self.config.get('weight_decay', 1e-4)
+        )
+        
+        combined_data = self.loader.get_combined_data('train')
+        indices = np.random.permutation(len(combined_data))
+        
+        loss_type = self.config.get('loss_type', 'mle')
+
+        # create causal mask
+        causal_mask = torch.triu(torch.ones((self.loader.max_seq_length +1, self.loader.max_seq_length +1), device=self.device), diagonal=1).bool()
+
+        batch_indices = indices[0:batch_size]
+        
+        batch_data = self.loader.create_masked_batch(
+            combined_data, batch_indices, self.device, 0.0
+        )
+        
+        if batch_data is None:
+            return
+
+        event_times, inter_event_times, event_types, lengths, T_obs, domain_ids, mask_positions, eos_mask_positions = batch_data
+
+        if mask_positions is None and eos_mask_positions is None:
+            src_key_padding_mask = None
+        elif mask_positions is not None and eos_mask_positions is None:
+            src_key_padding_mask = mask_positions
+        elif mask_positions is None and eos_mask_positions is not None:
+            src_key_padding_mask = eos_mask_positions
+        else:
+            src_key_padding_mask = mask_positions * eos_mask_positions
+       
+        self.optimizer.zero_grad(set_to_none=True)
+        
+        # Forward
+        type_logits, intensity = self.model(
+            event_times.unsqueeze(-1), inter_event_times.unsqueeze(-1), event_types, causal_mask, src_key_padding_mask
+        )
+
+        
+        intensity = intensity.clamp(min=self.epsilon).squeeze(-1)
+
+        if self.config.get('lambda_func_form', 'linear') == 'linear':
+            
+            if loss_type == 'matching':
+                time_loss = self.compute_stabilized_matching_loss_linear(
+                    intensity, event_times, lengths, T_obs
+                )
+            else:
+                time_loss = self.compute_stabilized_mle_loss_linear(
+                    intensity, event_times, lengths, T_obs
+                )
+        elif self.config.get('lambda_func_form', 'linear') == 'exp':
+            intensity = torch.clamp(intensity, min=self.epsilon)
+
+            if loss_type == 'matching':
+                time_loss = self.compute_stabilized_matching_loss_exp(
+                    intensity, event_times, lengths, T_obs
+                )
+            else:
+                time_loss = self.compute_stabilized_mle_loss_exp(
+                    intensity, event_times, lengths, T_obs
+                )
+
+        type_loss = self.compute_type_loss(
+            type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
+        )
+
+        if self.config.get('lambda_func_form', 'linear') == 'linear':
+            if loss_type == 'matching':
+                forecast_loss = self.compute_matching_forecasting_loss_linear(
+                    intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+                )
+            else:
+                forecast_loss = self.compute_mle_forecasting_loss_linear(
+                    intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+            ) 
+        elif self.config.get('lambda_func_form', 'linear') == 'exp':
+            if loss_type == 'matching':
+                forecast_loss = self.compute_matching_forecasting_loss_exp(
+                    intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+                )
+            else:
+                forecast_loss = self.compute_mle_forecasting_loss_exp(
+                    intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
+            ) 
+        
+        forecast_weight = self.config.get('forecast_loss_weight', 1.0)
+        type_weight = self.config.get('type_loss_weight', 1.0)
+        combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss
+        # Check for NaN
+        if torch.isnan(combined_loss) or torch.isinf(combined_loss):
+            if torch.isnan(time_loss) or torch.isinf(time_loss):
+                self.logger.warning(f"NaN/Inf time loss detected, skipping")
+            if torch.isnan(type_loss) or torch.isinf(type_loss):
+                self.logger.warning(f"NaN/Inf type loss detected, skipping")
+            if torch.isnan(forecast_loss) or torch.isinf(forecast_loss):
+                self.logger.warning(f"NaN/Inf forecast loss detected, skipping")
+            # self.logger.warning(f"NaN/Inf loss detected in, skipping")
+            print("Losses:", time_loss.item(), type_loss.item(), forecast_loss.item())
+            return 
+        
+        # Backward
+        combined_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+        self.optimizer.step()
+        return torch.cuda.max_memory_allocated(self.device)
+        
