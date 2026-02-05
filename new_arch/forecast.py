@@ -360,7 +360,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_test/tiny",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/losses_experiment/only_mle_retweet_v2",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },
@@ -438,7 +438,7 @@ if __name__ == "__main__":
             print(f"Error evaluating on dataset {dataset}: {e}")
             traceback.print_exc()
 
-    # next, forecast using the fine-tuned models
+    # # next, forecast using the fine-tuned models
 
     for dataset, dataset_cfg in cfg['eval_domains'].items():
         print("\n\n==============================")

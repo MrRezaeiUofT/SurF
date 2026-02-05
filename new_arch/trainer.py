@@ -12,6 +12,7 @@ from torch.optim.lr_scheduler import SequentialLR, LambdaLR, CosineAnnealingLR
 from data import MultiDomainTPPDataLoader
 from tqdm import tqdm
 from typing import Tuple, List, Dict, Any
+from long_horizon_scheduler import LongHorizonScheduler
 
 class SurFTrainer():
     def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict,
@@ -21,6 +22,13 @@ class SurFTrainer():
         self.config = config
         self.device = device
         self.epsilon = config.get('epsilon', 1e-4)
+
+        if self.config['long_horizon']['perform_long_horizon_loss']:
+            self.perform_long_horizon_loss = True
+            self.long_horizon_scheduler = LongHorizonScheduler(split=self.config['long_horizon']['split'], restart_window=self.config['long_horizon']['restart_window'])
+        else:
+            self.perform_long_horizon_loss = False
+            self.long_horizon_scheduler = None
 
         self.results_dir = config['results_dir']
         os.makedirs(self.results_dir, exist_ok=True)
@@ -32,12 +40,14 @@ class SurFTrainer():
                 'type_loss': [],
                 'time_loss': [],
                 'forecast_loss': [],
+                'variance_loss': [],
                 'total_loss': [],
                 'learning_rate': [],
                 'time_per_epoch': [],
                 'dev_type_loss': [],
                 'dev_time_loss': [],
                 'dev_forecast_loss': [],
+                'dev_variance_loss': [],
                 'dev_total_loss': []
             },
             'finetune': {}
@@ -428,7 +438,7 @@ class SurFTrainer():
 
         lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
 
-        u = torch.rand(lambdas.shape).clamp(min=1e-6).to(device)
+        u = torch.rand(lambdas.shape).clamp(min=self.epsilon).to(device)
         z = -torch.log(u).to(device)
 
         inter_times = z / (2 * lambda_sum)
@@ -450,6 +460,11 @@ class SurFTrainer():
             if return_num_points:
                 return time_loss, torch.sum(mask[:, 1:]).item()
             return time_loss
+        
+    # def compute_mle_forecasting_loss_linear_long_horizon(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, horizons: List[int], return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
+        
+        
+    #     pass
         
     def compute_mle_forecasting_loss_exp(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
@@ -486,6 +501,17 @@ class SurFTrainer():
                 return time_loss, torch.sum(mask[:, 1:]).item()
             return time_loss
         
+    def compute_variance_loss(self, lambdas, event_times, mask, return_num_points: bool = False) -> torch.Tensor:
+    
+        inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)
+        delta_z = lambdas[:, :-1] * inter_times + 0.5 * (lambdas[:, 1:] - lambdas[:, :-1]) * inter_times
+
+        loss = torch.square(torch.log(delta_z + self.epsilon)).mean()
+
+        if return_num_points:
+            return loss, torch.sum(mask[:, 1:]).item()
+        return loss
 
     def compute_matching_forecasting_loss_exp(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
@@ -538,6 +564,7 @@ class SurFTrainer():
         total_time_loss = 0.0
         total_type_loss = 0.0
         total_forecast_loss = 0.0
+        total_variance_loss = 0.0
         total_combined_loss = 0.0
         num_batches = 0
         
@@ -613,6 +640,8 @@ class SurFTrainer():
                 type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
             )
 
+            variance_loss = self.compute_variance_loss(intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float())
+
             if self.config.get('lambda_func_form', 'linear') == 'linear':
                 if loss_type == 'matching':
                     forecast_loss = self.compute_matching_forecasting_loss_linear(
@@ -631,10 +660,12 @@ class SurFTrainer():
                     forecast_loss = self.compute_mle_forecasting_loss_exp(
                         intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
                 ) 
+            forecast_loss = torch.sqrt(forecast_loss)
             
             forecast_weight = self.config.get('forecast_loss_weight', 1.0)
             type_weight = self.config.get('type_loss_weight', 1.0)
-            combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss
+            variance_weight = self.config.get('variance_loss_weight', 1.0)
+            combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss + variance_loss * variance_weight
             # Check for NaN
             if torch.isnan(combined_loss) or torch.isinf(combined_loss):
                 if torch.isnan(time_loss) or torch.isinf(time_loss):
@@ -643,25 +674,32 @@ class SurFTrainer():
                     self.logger.warning(f"NaN/Inf type loss detected in batch {num_batches}, skipping")
                 if torch.isnan(forecast_loss) or torch.isinf(forecast_loss):
                     self.logger.warning(f"NaN/Inf forecast loss detected in batch {num_batches}, skipping")
-                # self.logger.warning(f"NaN/Inf loss detected in batch {num_batches}, skipping")
-                print("Losses:", time_loss.item(), type_loss.item(), forecast_loss.item())
+                if torch.isnan(variance_loss) or torch.isinf(variance_loss):
+                    self.logger.warning(f"NaN/Inf variance loss detected in batch {num_batches}, skipping")
+                print("Losses:", time_loss.item(), type_loss.item(), forecast_loss.item(), variance_loss.item())
                 num_batches += 1
                 continue
             
             # Backward
             combined_loss.backward()
+
+            with torch.no_grad():
+                grad_norms = [(name, param.grad.norm().item()) for name, param in self.model.named_parameters() if param.grad is not None]
+                grad_norms.sort(key=lambda x: x[1], reverse=True)
+                top_3_grads = grad_norms[:3]
+                calc_grad_norm = torch.sqrt(torch.sum(torch.tensor([param.grad.norm().item()**2 for param in self.model.parameters() if param.grad is not None])))
+                top_3_grads = [(name, round(norm, 4)) for name, norm in top_3_grads]
+            
+
             orig_grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
 
             # get name of params with 3 biggest grad norms
 
-            grad_norms = [(name, param.grad.norm().item()) for name, param in self.model.named_parameters() if param.grad is not None]
-            grad_norms.sort(key=lambda x: x[1], reverse=True)
-            top_3_grads = grad_norms[:3]
-
             total_time_loss += time_loss.item()
             total_type_loss += type_loss.item()
             total_forecast_loss += forecast_loss.item()
+            total_variance_loss += variance_loss.item()
             total_combined_loss += combined_loss.item()
             num_batches += 1
 
@@ -670,7 +708,9 @@ class SurFTrainer():
                 'time_loss': time_loss.item(),
                 'type_loss': type_loss.item(),
                 'forecast_loss': forecast_loss.item(),
-                'orig_grad_norm': orig_grad_norm.item(),
+                'variance_loss': variance_loss.item(),
+                'orig_grad_norm': round(orig_grad_norm.item(), 4),
+                'calc_grad_norm': round(calc_grad_norm.item(), 4),
                 'top_3_grads': top_3_grads
             })
             
@@ -681,15 +721,16 @@ class SurFTrainer():
                     'time_loss': time_loss.item(),
                     'type_loss': type_loss.item(),
                     'forecast_loss': forecast_loss.item(),
+                    'variance_loss': variance_loss.item(),
                     'learning_rate': self.optimizer.param_groups[0]['lr']
                 })
 
         avg_time = total_time_loss / max(num_batches, 1)
         avg_type = total_type_loss / max(num_batches, 1)
         avg_forecast = total_forecast_loss / max(num_batches, 1)
+        avg_variance = total_variance_loss / max(num_batches, 1)
         avg_total = total_combined_loss / max(num_batches, 1)
-
-        return avg_time, avg_type, avg_forecast, avg_total
+        return avg_time, avg_type, avg_forecast, avg_variance, avg_total
 
     
     def pretrain(self, num_epochs: int, batch_size: int, learning_rate: float, patience: int = 10, early_stopping_min_epochs: int = 10,
@@ -725,12 +766,13 @@ class SurFTrainer():
         for epoch in range(num_epochs):
             epoch_start = time.time()
             
-            time_loss, type_loss, forecast_loss, total_loss = self.pretrain_epoch(batch_size, self.config.get('mask_prob', 0.15))
+            time_loss, type_loss, forecast_loss, variance_loss, total_loss = self.pretrain_epoch(batch_size, self.config.get('mask_prob', 0.15))
 
             dev_metrics = self.evaluate(all_domains,'dev', batch_size)
             dev_time_loss = dev_metrics['surf_loss']
             dev_type_loss = dev_metrics['type_loss']
             dev_forecast_loss = dev_metrics['time_rmse']**2
+            dev_variance_loss = dev_metrics['variance_loss']
             dev_total_loss = dev_metrics['loss']
             
             self.scheduler.step()
@@ -741,12 +783,14 @@ class SurFTrainer():
             self.training_history['pretrain']['time_loss'].append(time_loss)
             self.training_history['pretrain']['type_loss'].append(type_loss)
             self.training_history['pretrain']['forecast_loss'].append(forecast_loss)
+            self.training_history['pretrain']['variance_loss'].append(variance_loss)
             self.training_history['pretrain']['total_loss'].append(total_loss)
             self.training_history['pretrain']['learning_rate'].append(self.optimizer.param_groups[0]['lr'])
             self.training_history['pretrain']['time_per_epoch'].append(epoch_time)
             self.training_history['pretrain']['dev_time_loss'].append(dev_time_loss)
             self.training_history['pretrain']['dev_type_loss'].append(dev_type_loss)
             self.training_history['pretrain']['dev_forecast_loss'].append(dev_forecast_loss)
+            self.training_history['pretrain']['dev_variance_loss'].append(dev_variance_loss)
             self.training_history['pretrain']['dev_total_loss'].append(dev_total_loss)
 
             # Log metrics
@@ -755,10 +799,12 @@ class SurFTrainer():
                 'time_loss': time_loss,
                 'type_loss': type_loss,
                 'forecast_loss': forecast_loss,
+                'variance_loss': variance_loss,
                 'dev_loss': dev_total_loss,
                 'dev_time_loss': dev_time_loss,
                 'dev_type_loss': dev_type_loss,
                 'dev_forecast_loss': dev_forecast_loss,
+                'dev_variance_loss': dev_variance_loss,
                 'learning_rate': self.optimizer.param_groups[0]['lr']
             })
 
@@ -782,13 +828,13 @@ class SurFTrainer():
             # if epoch % 5 == 0:
             self.logger.info(
                 f"Train Metrics - Epoch {epoch:3d}/{num_epochs} | "
-                f"Time: {time_loss:.6f} | Type: {type_loss:.6f} | Forecast: {forecast_loss:.6f} | "
+                f"Time: {time_loss:.6f} | Type: {type_loss:.6f} | Forecast: {forecast_loss:.6f} | Variance: {variance_loss:.6f} | "
                 f"Total: {total_loss:.6f} | Time: {epoch_time:.2f}s | "
                 f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
             )
             self.logger.info(
                 f" Dev Metrics - Epoch {epoch:3d}/{num_epochs} | "
-                f"Time: {dev_time_loss:.6f} | Type: {dev_type_loss:.6f} | Forecast: {dev_forecast_loss:.6f} | "
+                f"Time: {dev_time_loss:.6f} | Type: {dev_type_loss:.6f} | Forecast: {dev_forecast_loss:.6f} | Variance: {dev_variance_loss:.6f} | "
                 f"Total: {dev_total_loss:.6f}"
             )
 
@@ -817,6 +863,7 @@ class SurFTrainer():
         total_time_loss = 0.0
         total_type_loss = 0.0
         total_forecast_loss = 0.0
+        total_variance_loss = 0.0
         num_batches = 0
         
         loss_type = self.config.get('loss_type', 'mle')
@@ -870,6 +917,8 @@ class SurFTrainer():
                 type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
             )
 
+            variance_loss = self.compute_variance_loss(intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float())
+
             if self.config.get('lambda_func_form', 'linear') == 'linear':
                 if loss_type == 'matching':
                     forecast_loss = self.compute_matching_forecasting_loss_linear(
@@ -883,10 +932,11 @@ class SurFTrainer():
                 forecast_loss = self.compute_mle_forecasting_loss_exp(
                     intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float()
                 )
-            
+            forecast_loss = torch.sqrt(forecast_loss)
             forecast_weight = self.config.get('forecast_loss_weight', 1.0)
             type_weight = self.config.get('type_loss_weight', 1.0)
-            combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss
+            variance_weight = self.config.get('variance_loss_weight', 1.0)
+            combined_loss = time_loss + forecast_weight * forecast_loss + type_weight * type_loss + variance_loss * variance_weight
 
             if torch.isnan(combined_loss) or torch.isinf(combined_loss):
                 self.logger.warning(f"NaN/Inf loss in fine-tuning batch {num_batches}, skipping")
@@ -894,13 +944,22 @@ class SurFTrainer():
             
             # Backward
             combined_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            with torch.no_grad():
+                grad_norms = [(name, param.grad.norm().item()) for name, param in self.model.named_parameters() if param.grad is not None]
+                grad_norms.sort(key=lambda x: x[1], reverse=True)
+                top_3_grads = grad_norms[:3]
+                calc_grad_norm = torch.sqrt(torch.sum(torch.tensor([param.grad.norm().item()**2 for param in self.model.parameters() if param.grad is not None])))
+                top_3_grads = [(name, round(norm, 4)) for name, norm in top_3_grads]
+
+            orig_grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
+
 
             total_combined_loss += combined_loss.item()
             total_time_loss += time_loss.item()
             total_type_loss += type_loss.item()
             total_forecast_loss += forecast_loss.item()
+            total_variance_loss += variance_loss.item()
             num_batches += 1
 
             tqdm.set_postfix(pbar, {
@@ -908,6 +967,10 @@ class SurFTrainer():
                 'time_loss': time_loss.item(),
                 'type_loss': type_loss.item(),
                 'forecast_loss': forecast_loss.item(),
+                'variance_loss': variance_loss.item(),
+                'orig_grad_norm': round(orig_grad_norm.item(), 4),
+                'calc_grad_norm': round(calc_grad_norm.item(), 4),
+                'top_3_grads': top_3_grads
             })
             
             # Log batch metrics
@@ -917,12 +980,14 @@ class SurFTrainer():
                     'time_loss': time_loss.item(),
                     'type_loss': type_loss.item(),
                     'forecast_loss': forecast_loss.item(),
+                    'variance_loss': variance_loss.item(),
                     'learning_rate': self.optimizer.param_groups[0]['lr']
                 })
 
         avg_time = total_time_loss / max(num_batches, 1)
         avg_type = total_type_loss / max(num_batches, 1)
         avg_forecast = total_forecast_loss / max(num_batches, 1)
+        avg_variance = total_variance_loss / max(num_batches, 1)
         avg_total = total_combined_loss / max(num_batches, 1)
 
         return avg_total
@@ -951,13 +1016,10 @@ class SurFTrainer():
         
         # Optimizer
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = optim.AdamW(trainable_params, lr=learning_rate,
-                                    weight_decay=self.config.get('weight_decay', 1e-4))
+        self.optimizer = optim.Adam(trainable_params, lr=learning_rate)
         
         warmup_scheduler = LambdaLR(self.optimizer, 
-                                    lr_lambda = lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor,
-                                    last_epoch=warmup_total_iters)
-
+                                    lr_lambda = lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor)
         main_scheduler = CosineAnnealingLR(
             self.optimizer,
             T_max=num_epochs,          # Decay for remaining 70 epochs
@@ -1072,12 +1134,14 @@ class SurFTrainer():
         type_accuracies = []
         type_losses = []
         forecast_losses = []
+        variances_losses = []
         mae_losses = []
 
         num_time_losses = []
         num_type_losses = []
         num_type_accuracies = []
         num_forecast_losses = []
+        num_variance_losses = []
         num_batches = 0
         
         loss_type = self.config.get('loss_type', 'mle')
@@ -1129,6 +1193,9 @@ class SurFTrainer():
                 type_loss, type_accuracy, num_type_events = self.compute_type_loss(
                     type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths, return_type_accuracy=True, return_num_points=True
                 )
+                variance_loss, num_variance_events = self.compute_variance_loss(
+                    intensity, event_times, (1-eos_mask_positions[:, 1:]).float(), return_num_points=True
+                )
 
                 if self.config.get('lambda_func_form', 'linear') == 'linear':
                     if loss_type == 'matching':
@@ -1151,11 +1218,13 @@ class SurFTrainer():
                 time_losses.append(time_loss.item() * num_time_events)
                 mae_losses.append(mae_loss.item() * num_forecast_events)
                 type_losses.append(type_loss.item() * num_type_events)
+                variances_losses.append(variance_loss.item() * num_variance_events)
 
                 num_time_losses.append(num_time_events)
                 num_type_accuracies.append(num_type_events)
                 num_forecast_losses.append(num_forecast_events)
                 num_type_losses.append(num_type_events)
+                num_variance_losses.append(num_variance_events)
                 num_batches += 1
                 
                 tqdm.set_postfix(pbar, {
@@ -1163,6 +1232,7 @@ class SurFTrainer():
                     'dev_time_loss': time_loss.item(),
                     'dev_type_loss': type_loss.item(),
                     'dev_forecast_loss': forecast_loss.item(),
+                    'dev_variance_loss': variance_loss.item(),
                     'dev_mae_loss': mae_loss.item(),
                 })
         
@@ -1175,11 +1245,13 @@ class SurFTrainer():
         avg_type_accuracy = np.sum(type_accuracies) / max(np.sum(num_type_accuracies), 1)
         avg_rmse = np.sqrt(np.sum(forecast_losses) / max(np.sum(num_forecast_losses), 1))
         avg_mae_loss = np.sum(mae_losses) / max(np.sum(num_forecast_losses), 1)
-        avg_loss = avg_time_loss + self.config.get("forecast_loss_weight", 1.0) * avg_rmse ** 2 + self.config.get("type_loss_weight", 1.0) * avg_type_loss
+        avg_variance_loss = np.sum(variances_losses) / max(np.sum(num_variance_losses), 1)
+        avg_loss = avg_time_loss + self.config.get("forecast_loss_weight", 1.0) * avg_rmse ** 2 + self.config.get("type_loss_weight", 1.0) * avg_type_loss + self.config.get("variance_loss_weight", 1.0) * avg_variance_loss
         return {
             'loss': avg_loss,
             'surf_loss': avg_time_loss,
             'type_loss': avg_type_loss,
+            'variance_loss': avg_variance_loss,
             'time_rmse': avg_rmse,
             'time_mae': avg_mae_loss,
             'type_accuracy': avg_type_accuracy,

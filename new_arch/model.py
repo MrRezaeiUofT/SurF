@@ -33,6 +33,12 @@ class SurFModel(nn.Module):
                  epsilon: float = 1e-4):
         super(SurFModel, self).__init__()
         self.epsilon = epsilon
+
+        # Learnable time normalization parameters
+        self.register_buffer('abs_time_mean', torch.tensor(0.0))
+        self.register_buffer('abs_time_std', torch.tensor(1.0))
+        self.register_buffer('inter_time_mean', torch.tensor(0.0))
+        self.register_buffer('inter_time_std', torch.tensor(1.0))
         
         # Type embedding
 
@@ -120,6 +126,28 @@ class SurFModel(nn.Module):
 # lambdas: t1, .., tN, lambdan+1 (slope at tN)
 # tN and T slope
 
+    def set_time_statistics(self, abs_times: torch.Tensor, inter_times: torch.Tensor):
+        """Call this once on training data before training"""
+        # Use log-transform then compute stats
+        log_abs = torch.log1p(abs_times)
+        log_inter = torch.log1p(inter_times)
+        
+        self.abs_time_mean = log_abs.mean()
+        self.abs_time_std = log_abs.std() + 1e-8
+        self.inter_time_mean = log_inter.mean()
+        self.inter_time_std = log_inter.std() + 1e-8
+    
+    def normalize_times(self, abs_time_seq, inter_time_seq):
+        # Log transform
+        abs_time_seq = torch.log1p(abs_time_seq)
+        inter_time_seq = torch.log1p(inter_time_seq)
+        
+        # Standardize to mean=0, std=1
+        abs_time_seq = (abs_time_seq - self.abs_time_mean) / self.abs_time_std
+        inter_time_seq = (inter_time_seq - self.inter_time_mean) / self.inter_time_std
+        
+        return abs_time_seq, inter_time_seq
+
     def forward(self, 
                 abs_time_seq: torch.Tensor, 
                 inter_time_seq: torch.Tensor,
@@ -150,7 +178,7 @@ class SurFModel(nn.Module):
         # print(f"eos_mask: {eos_mask.shape if eos_mask is not None else 'None'}")
 
 
-        abs_time_seq, inter_time_seq =(abs_time_seq)**(1/4), (inter_time_seq)**(1/4)
+        abs_time_seq, inter_time_seq = self.normalize_times(abs_time_seq, inter_time_seq)
         # Type embedding
         type_emb = self.type_embedding(type_seq) # (batch_size, seq_len, type_embedding_dim)
 
