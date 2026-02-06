@@ -3,9 +3,12 @@ import os
 import json
 import time
 import torch
-import hydra
+# import hydra
 import torch.nn.functional as F
-from omegaconf import OmegaConf
+try:
+    from omegaconf import OmegaConf
+except ImportError:
+    OmegaConf = None
 import numpy as np
 import torch.optim as optim
 from torch.optim.lr_scheduler import SequentialLR, LambdaLR, CosineAnnealingLR
@@ -75,7 +78,12 @@ class SurFTrainer():
             ]
         )
 
-        config_dict = OmegaConf.to_container(self.config, resolve=True)
+        if OmegaConf is not None and hasattr(self.config, '__class__') and 'DictConfig' in str(type(self.config)):
+            config_dict = OmegaConf.to_container(self.config, resolve=True)
+        elif isinstance(self.config, dict):
+            config_dict = self.config
+        else:
+            config_dict = vars(self.config) if hasattr(self.config, '__dict__') else dict(self.config)
         self.logger = logging.getLogger(__name__)
         self.logger.info("="*80)
         self.logger.info("Enhanced Foundation Model Training")
@@ -165,56 +173,46 @@ class SurFTrainer():
 
     def compute_stabilized_mle_loss_linear(self, lambdas: torch.Tensor, event_times: torch.Tensor,
                                     lengths: torch.Tensor, T_obs: float, return_num_points: bool = False):
-        """Stabilized MLE loss with better numerical properties"""
-
-        alphas = (lambdas[:, 1:-1] - lambdas[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=self.epsilon)
-        future_lambdas = torch.gather(lambdas, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)
-        alphas = torch.cat([alphas, future_lambdas.unsqueeze(1)], dim=1) # this last element is only used as a dummy here to ensure alphas is the right shape for later computations
-        lambdas = lambdas[:, :-1]
-        event_times = event_times[:, 1:]
-
+        """
+        SurF MLE loss with piecewise-linear intensity.
+        
+        L = Σ_{i=1}^N ∫_{t_{i-1}}^{t_i} λ(s) ds + ∫_{t_N}^T λ(s) ds - Σ_{i=1}^N log λ(t_i)
+        
+        With piecewise-linear intensity, the integral over [t_{i-1}, t_i] equals
+        0.5 * (I_{i-1} + I_i) * τ_i  (trapezoidal rule).
+        
+        Alignment: model output at position i (I_i) predicts the next event (position i+1).
+        - I_i is the starting intensity for interval [t_i, t_{i+1}]
+        - The intensity at event t_i is I_i (continuous from the previous interval)
+        - Log-likelihood uses log(I_i) for events at positions 1..N
+        """
         batch_size, max_len = event_times.shape
         device = event_times.device
-        
-            
-        # Integral from 0 to t₁
-        first_times = event_times[:, 0].clamp(min=self.epsilon)
-        first_lambdas = torch.zeros_like(first_times)  # Take the first intensity to be 0
-        first_alphas = (lambdas[:, 0] - first_lambdas) / first_times
-        
-        first_integral = first_lambdas * first_times + 0.5 * first_alphas * (first_times ** 2)
-        first_mask = (lengths > 0).float()
-        total_integral = (first_integral * first_mask).sum()
-        
-        # Intervals
-        if max_len > 1:
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
-            
-            lambda_i_minus_1 = lambdas[:, :-1]
-            alpha_i_minus_1 = alphas[:, :-1]
-            
-            linear_integral = lambda_i_minus_1 * inter_times
-            quadratic_integral = 0.5 * alpha_i_minus_1 * (inter_times ** 2)
-            integral_term = linear_integral + quadratic_integral
-            
-            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
-            total_integral = total_integral + (integral_term * interval_mask.float()).sum()
-        
-        # Survival
-        last_event_idx = (lengths - 1).clamp(min=0)
-        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_lambdas = torch.gather(lambdas, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = (future_lambdas - last_lambdas) / (T_obs - last_times).clamp(min=self.epsilon)
-        
+
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)
+
+        # --- Integral terms: Σ_{i=1}^N 0.5 * (I_{i-1} + I_i) * τ_i ---
+        # tau[j] = event_times[j+1] - event_times[j] for interval [pos j, pos j+1]
+        tau = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)  # (batch, max_len-1)
+
+        # Trapezoidal integral per interval: 0.5 * (I_j + I_{j+1}) * tau_j
+        integral_per_interval = 0.5 * (lambdas[:, :-1] + lambdas[:, 1:]) * tau  # (batch, max_len-1)
+
+        # Mask: N valid intervals (positions 0..N-1 in the tau array)
+        interval_mask = torch.arange(max_len - 1, device=device)[None, :] < lengths[:, None]
+        total_integral = (integral_per_interval * interval_mask.float()).sum()
+
+        # --- Survival term: I_N * (T - t_N) with α_N = 0 ---
+        last_lambdas = torch.gather(lambdas, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)  # I_N
+        last_times = torch.gather(event_times, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)  # t_N
         survival_time = (T_obs - last_times).clamp(min=0.0)
-        survival_linear = last_lambdas * survival_time
-        survival_quadratic = 0.5 * last_alphas * (survival_time ** 2)
-        survival_term = (survival_linear + survival_quadratic).sum()
-        
-        # Log-likelihood
-        event_mask = torch.arange(max_len, device=device)[None, :] < lengths[:, None]
-        log_likelihood = (torch.log(lambdas) * event_mask.float()).sum()
-        
+        survival_term = (last_lambdas * survival_time).sum()
+
+        # --- Log-likelihood: Σ_{i=1}^N log(I_i) ---
+        # lambdas[:, 1:] = [I_1, I_2, ...]; mask selects positions 0..N-1 → I_1..I_N
+        event_mask = torch.arange(max_len - 1, device=device)[None, :] < lengths[:, None]
+        log_likelihood = (torch.log(lambdas[:, 1:].clamp(min=self.epsilon)) * event_mask.float()).sum()
+
         num_events = event_mask.sum().item()
         time_nll = (total_integral + survival_term - log_likelihood) / max(num_events, 1)
 
@@ -285,64 +283,42 @@ class SurFTrainer():
     def compute_stabilized_matching_loss_linear(self, intensity: torch.Tensor, event_times: torch.Tensor,
                                     lengths: torch.Tensor, T_obs: float, return_num_points: bool = False):
         """
-        Stabilized matching loss with direct integrated intensity formulation.
-        L = sum (Δz_i - 1)^2 + (Δz_survival)^2
-        where Δz_i = λ_{i-1}*τ_i + 0.5*α_{i-1}*τ_i^2
+        SurF intensity matching loss with piecewise-linear intensity.
+        
+        L = Σ_{i=2}^N (Δz_i - 1)² + (Δz_surv)²
+        where Δz_i = 0.5 * (I_{i-1} + I_i) * τ_i  (trapezoidal rule)
+        
+        The sum starts from i=2 (skipping the first interval [0, t_1])
+        because it is not a proper inter-event interval.
         """
-        slopes = (intensity[:, 1:-1] - intensity[:, :-2]) / (event_times[:, 2:] - event_times[:, 1:-1]).clamp(min=self.epsilon)
-        slopes = torch.cat([slopes, intensity[:, -1:]], dim=1) # note that this last element isn't actually a slope; it's used in the computation for slope later in this function
-
-        intensity = intensity[:, :-1]
-        event_times = event_times[:, 1:]
-
         batch_size, max_len = event_times.shape
         device = event_times.device
-        
-        
-        # Clamp intensities and slopes for numerical stability
+
         intensities = intensity.squeeze(-1).clamp(min=self.epsilon, max=100.0)
-        alpha_slopes = slopes.squeeze(-1).clamp(min=-5.0, max=5.0)
-        
-        # --- 1. Interval Loss (for i=2 to N) ---
-        interval_loss = torch.tensor(0.0, device=device)
-        if max_len > 1:
-            # Compute inter-arrival times
-            inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
-            
-            # Get intensity and slope from previous event
-            lambda_i_minus_1 = intensities[:, :-1]
-            alpha_i_minus_1 = alpha_slopes[:, :-1]
-            
-            # Compute integrated intensity: Δz_i = λ_{i-1}*τ_i + 0.5*α_{i-1}*τ_i²
-            integrated_intensity = lambda_i_minus_1 * inter_times + 0.5 * alpha_i_minus_1 * inter_times**2
-            
-            # Direct squared error: (Δz_i - 1)²
-            # Target is 1 because Δz_i should be exponential(1) with E[Δz_i] = 1
-            squared_error = (integrated_intensity - 1.0) ** 2
-            
-            # Mask for valid intervals
-            interval_mask = torch.arange(max_len - 1, device=device)[None, :] < (lengths - 1)[:, None]
-            interval_loss = (squared_error * interval_mask.float()).sum()
-        
-        # --- 2. Survival Loss (from t_N to T) ---
-        last_event_idx = (lengths - 1).clamp(min=0)
-        last_times = torch.gather(event_times, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_lambdas = torch.gather(intensities, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = torch.gather(alpha_slopes, 1, last_event_idx.unsqueeze(1)).squeeze(1)
-        last_alphas = (last_alphas - last_lambdas) / (T_obs - last_times).clamp(min=self.epsilon)
-        
-        # Compute survival period duration
+
+        # --- 1. Interval Loss (i=2,...,N → skip first interval [0, t_1]) ---
+        # tau[j] = event_times[j+1] - event_times[j]
+        tau = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)  # (batch, max_len-1)
+
+        # Integrated intensity: Δz = 0.5 * (I_j + I_{j+1}) * tau_j
+        delta_z = 0.5 * (intensities[:, :-1] + intensities[:, 1:]) * tau  # (batch, max_len-1)
+
+        squared_error = (delta_z - 1.0) ** 2
+
+        # Mask: skip position 0 (interval [0, t_1]), include positions 1..N-1
+        interval_mask = (torch.arange(max_len - 1, device=device)[None, :] >= 1) & \
+                        (torch.arange(max_len - 1, device=device)[None, :] < lengths[:, None])
+        interval_loss = (squared_error * interval_mask.float()).sum()
+
+        # --- 2. Survival Loss (t_N to T) with α_N = 0 ---
+        last_lambdas = torch.gather(intensities, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)  # I_N
+        last_times = torch.gather(event_times, 1, lengths.clamp(min=0).unsqueeze(1)).squeeze(1)  # t_N
         survival_time = (T_obs - last_times).clamp(min=0.0)
-        
-        # Compute integrated intensity in survival period: Δz_surv = λ_N*(T-t_N) + 0.5*α_N*(T-t_N)²
-        survival_integrated_intensity = last_lambdas * survival_time + 0.5 * last_alphas * survival_time**2
-        
-        # Loss: (Δz_surv)² (target is 0 since no events should occur)
-        survival_loss = (survival_integrated_intensity ** 2).sum()
-        
+        survival_delta_z = last_lambdas * survival_time
+        survival_loss = (survival_delta_z ** 2).sum()
+
         # --- 3. Combine and Normalize ---
-        # Normalize time loss by number of intervals
-        num_intervals = (lengths - 1).clamp(min=0).sum().item() + batch_size  # inter-event + survival
+        num_intervals = interval_mask.sum().item() + batch_size  # inter-event + survival
         time_loss = (interval_loss + survival_loss) / max(num_intervals, 1)
 
         if return_num_points:
@@ -383,82 +359,83 @@ class SurFTrainer():
 
     def compute_matching_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
-        Compute forecasting loss using negative log-likelihood for exponential distribution
+        One-step-ahead forecasting loss using inverse transform sampling.
+        
+        The model output at position j+1 (I_{j+1}) predicts the next event.
+        With constant intensity: Δt = z / I_{j+1}, z ~ Exp(1).
+        
         Args:
-            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
-            event_times: Tensor of shape (batch_size, max_len) with true event times
-            mask: Tensor of shape (batch_size, max_len) indicating valid events
+            lambdas: intensity[:, :-1] = [I_0, I_1, ..., I_{max_len-2}]
+            event_times: event_times_orig[:, 1:] = [t_1, t_2, ..., t_N, 0, ...]
+            mask: valid event indicator (1 for real events, 0 for padding)
         """
-
         batch_size, max_len = event_times.shape
         device = event_times.device
 
-        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch, max_len)
 
-        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)
+        # Rate for predicting event at shifted position j+1 is I_{j+1} = lambdas[:, j+1]
+        rate = lambdas[:, 1:].clamp(min=self.epsilon)  # (batch, max_len-1)
 
-        lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
+        u = torch.rand(rate.shape, device=device).clamp(min=self.epsilon)
+        z = -torch.log(u)
 
-        u = torch.rand(lambdas.shape).to(device)
-        z = -torch.log(u).to(device)
+        inter_times = z / rate  # Δt = z / I_{j+1}
+        inter_times = inter_times.clamp(min=self.epsilon)
 
-        inter_times = z / (2 * lambda_sum)
+        pred_times = event_times[:, :-1] + inter_times  # (batch, max_len-1)
 
-        inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
-
-        inter_times = torch.clamp(inter_times, self.epsilon, None)
-
-        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
-        
-        time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
+        valid_mask = mask[:, 1:]
+        num_valid = torch.sum(valid_mask).clamp(min=1)
+        time_loss = F.mse_loss(pred_times * valid_mask, event_times[:, 1:] * valid_mask, reduction='sum') / num_valid
 
         if return_mae:
-            mae_loss = F.l1_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])        
+            mae_loss = F.l1_loss(pred_times * valid_mask, event_times[:, 1:] * valid_mask, reduction='sum') / num_valid
             if return_num_points:
-                return time_loss, mae_loss, torch.sum(mask[:, 1:]).item()
+                return time_loss, mae_loss, num_valid.item()
             return time_loss, mae_loss
         else:
             if return_num_points:
-                return time_loss, torch.sum(mask[:, 1:]).item()
+                return time_loss, num_valid.item()
             return time_loss
 
     def compute_mle_forecasting_loss_linear(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
         """
-        Compute forecasting loss using negative log-likelihood for exponential distribution
+        One-step-ahead forecasting loss (same formula as matching version).
+        
         Args:
-            lambdas: Tensor of shape (batch_size, max_len, 1) with predicted intensities
-            event_times: Tensor of shape (batch_size, max_len) with true event times
-            mask: Tensor of shape (batch_size, max_len) indicating valid events
+            lambdas: intensity[:, :-1] = [I_0, I_1, ..., I_{max_len-2}]
+            event_times: event_times_orig[:, 1:] = [t_1, t_2, ..., t_N, 0, ...]
+            mask: valid event indicator (1 for real events, 0 for padding)
         """
         batch_size, max_len = event_times.shape
         device = event_times.device
 
-        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
-        lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)
+        lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch, max_len)
 
-        lambdas = lambdas[:, :-1]  # (batch_size, max_len-1)
+        # Rate for predicting event at shifted position j+1 is I_{j+1} = lambdas[:, j+1]
+        rate = lambdas[:, 1:].clamp(min=self.epsilon)  # (batch, max_len-1)
 
-        u = torch.rand(lambdas.shape).clamp(min=self.epsilon).to(device)
-        z = -torch.log(u).to(device)
+        u = torch.rand(rate.shape, device=device).clamp(min=self.epsilon)
+        z = -torch.log(u)
 
-        inter_times = z / (2 * lambda_sum)
+        inter_times = z / rate  # Δt = z / I_{j+1}
+        inter_times = inter_times.clamp(min=self.epsilon)
 
-        inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
+        pred_times = event_times[:, :-1] + inter_times  # (batch, max_len-1)
 
-        inter_times = torch.clamp(inter_times, self.epsilon, None)
-
-        pred_times = event_times[:, :-1] + inter_times  # (batch_size, max_len-1)
-        
-        time_loss = F.mse_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])
+        valid_mask = mask[:, 1:]
+        num_valid = torch.sum(valid_mask).clamp(min=1)
+        time_loss = F.mse_loss(pred_times * valid_mask, event_times[:, 1:] * valid_mask, reduction='sum') / num_valid
 
         if return_mae:
-            mae_loss = F.l1_loss(pred_times * mask[:, 1:], event_times[:, 1:] * mask[:, 1:], reduction='sum') / torch.sum(mask[:, 1:])        
+            mae_loss = F.l1_loss(pred_times * valid_mask, event_times[:, 1:] * valid_mask, reduction='sum') / num_valid
             if return_num_points:
-                return time_loss, mae_loss, torch.sum(mask[:, 1:]).item()
+                return time_loss, mae_loss, num_valid.item()
             return time_loss, mae_loss
         else:
             if return_num_points:
-                return time_loss, torch.sum(mask[:, 1:]).item()
+                return time_loss, num_valid.item()
             return time_loss
         
     # def compute_mle_forecasting_loss_linear_long_horizon(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, horizons: List[int], return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
@@ -502,15 +479,28 @@ class SurFTrainer():
             return time_loss
         
     def compute_variance_loss(self, lambdas, event_times, mask, return_num_points: bool = False) -> torch.Tensor:
-    
-        inter_times = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)
+        """
+        Regularization loss: penalizes deviation of integrated intensity from 1.
+        
+        Expects full (non-shifted) arrays:
+            lambdas: (batch, max_len) - model intensity output at each position
+            event_times: (batch, max_len) - [0, t_1, t_2, ..., t_N, 0, 0, ...]
+            mask: (batch, max_len-1) - valid interval indicator
+        """
         lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)
-        delta_z = lambdas[:, :-1] * inter_times + 0.5 * (lambdas[:, 1:] - lambdas[:, :-1]) * inter_times
+        tau = (event_times[:, 1:] - event_times[:, :-1]).clamp(min=self.epsilon)  # (batch, max_len-1)
+        
+        # Trapezoidal integrated intensity: Δz = 0.5 * (I_j + I_{j+1}) * tau_j
+        delta_z = 0.5 * (lambdas[:, :-1] + lambdas[:, 1:]) * tau  # (batch, max_len-1)
 
-        loss = torch.square(torch.log(delta_z + self.epsilon)).mean()
+        loss_per_interval = torch.square(torch.log(delta_z + self.epsilon))
+        
+        # Apply mask to exclude padding
+        num_valid = mask.sum().clamp(min=1)
+        loss = (loss_per_interval * mask).sum() / num_valid
 
         if return_num_points:
-            return loss, torch.sum(mask[:, 1:]).item()
+            return loss, num_valid.item()
         return loss
 
     def compute_matching_forecasting_loss_exp(self, lambdas: torch.Tensor, event_times:torch.Tensor, mask:torch.Tensor, return_num_points: bool = False, return_mae: bool = False) -> torch.Tensor:
@@ -640,7 +630,7 @@ class SurFTrainer():
                 type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
             )
 
-            variance_loss = self.compute_variance_loss(intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float())
+            variance_loss = self.compute_variance_loss(intensity, event_times, (1 - eos_mask_positions[:, 1:]).float())
 
             if self.config.get('lambda_func_form', 'linear') == 'linear':
                 if loss_type == 'matching':
@@ -905,7 +895,7 @@ class SurFTrainer():
             elif self.config.get('lambda_func_form', 'linear') == 'exp':
                 # Compute losses
                 if loss_type == 'matching':
-                    time_loss = self.compute_stabilized_mle_loss_exp(
+                    time_loss = self.compute_stabilized_matching_loss_exp(
                         intensity, event_times, lengths, T_obs
                     )
                 else:
@@ -917,7 +907,7 @@ class SurFTrainer():
                 type_logits[:, :-1], event_types[:, 1:], self.model.type_embedding.weight, lengths
             )
 
-            variance_loss = self.compute_variance_loss(intensity[:, :-1], event_times[:, 1:], (1 - eos_mask_positions[:, 1:]).float())
+            variance_loss = self.compute_variance_loss(intensity, event_times, (1 - eos_mask_positions[:, 1:]).float())
 
             if self.config.get('lambda_func_form', 'linear') == 'linear':
                 if loss_type == 'matching':
@@ -1182,7 +1172,7 @@ class SurFTrainer():
                 elif self.config.get('lambda_func_form', 'linear') == 'exp':
                     # Compute losses
                     if loss_type == 'matching':
-                        time_loss, num_time_events = self.compute_stabilized_mle_loss_exp(
+                        time_loss, num_time_events = self.compute_stabilized_matching_loss_exp(
                             intensity, event_times, lengths, T_obs, return_num_points=True
                         )
                     else:

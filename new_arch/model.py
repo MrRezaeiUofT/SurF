@@ -15,10 +15,35 @@ from collections import defaultdict
 import warnings
 import argparse
 from dataclasses import dataclass
-import hydra
+# import hydra
 from data import EventSequence
 
 warnings.filterwarnings('ignore')
+
+
+class TemporalEncoding(nn.Module):
+    """Learnable sinusoidal temporal encoding for continuous time.
+    
+    Maps a scalar time value to a d_model-dimensional embedding using
+    learned frequency bases:  t → Linear(1, d/2) → [sin(·), cos(·)]
+    
+    This captures multi-scale temporal patterns far better than a plain MLP
+    from a single scalar, and is the standard approach in TPP transformers.
+    """
+    def __init__(self, d_model: int, dropout: float = 0.0):
+        super().__init__()
+        half = d_model // 2
+        self.freq = nn.Linear(1, half)
+        self.proj = nn.Linear(d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, t):
+        # t: (batch, seq_len, 1)
+        phase = self.freq(t)                                       # (batch, seq_len, d/2)
+        emb = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1)  # (batch, seq_len, d)
+        return self.drop(self.norm(self.proj(emb)))
+
 
 class SurFModel(nn.Module):
     def __init__(self, 
@@ -44,28 +69,12 @@ class SurFModel(nn.Module):
 
         self.type_embedding = nn.Embedding(num_types, type_embedding_dim)
 
-        # Absolute time embedding
-        self.absolute_time_embedding = nn.Sequential(
-            nn.Linear(1, time_embedding_dim),
-            nn.LayerNorm(time_embedding_dim),
-            nn.GELU(),
-            nn.Dropout(dropout * 0.5),
-            nn.Linear(time_embedding_dim, time_embedding_dim),
-            nn.LayerNorm(time_embedding_dim)
-        )
+        # Temporal encodings (learnable sinusoidal bases)
+        self.absolute_time_embedding = TemporalEncoding(time_embedding_dim, dropout=dropout * 0.5)
 
         d_time = time_embedding_dim // 2
         self.dtime = d_time
-        self.inter_time_embedding = nn.Sequential(
-            nn.Linear(1, d_time * 2),
-            nn.LayerNorm(d_time * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_time * 2, d_time),
-            nn.LayerNorm(d_time),
-            nn.GELU(),
-            nn.Linear(d_time, d_time)
-        )
+        self.inter_time_embedding = TemporalEncoding(d_time, dropout=dropout)
 
         # Transformer Encoder Layers
 
@@ -212,7 +221,19 @@ class SurFModel(nn.Module):
 
     @torch.no_grad()
     def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int) -> List[EventSequence]:
-        # Assumption: All context sequences have the same length and are from the same domain
+        """
+        Autoregressive forecasting using inverse transform sampling (Equation 6).
+        
+        For piecewise-linear intensity, the inter-arrival time is sampled by solving:
+            λ·Δt + 0.5·α·Δt² = -log(U)
+        
+        Solution (quadratic formula):
+            Δt = (-λ + sqrt(λ² + 2α·z)) / α   when |α| > ε
+            Δt = z / λ                          when |α| ≤ ε  (constant intensity)
+        
+        where z = -log(U), U ~ Uniform(0,1).
+        The slope α is estimated from the last two intensity predictions.
+        """
         self.eval()
         device = next(self.parameters()).device
 
@@ -222,13 +243,11 @@ class SurFModel(nn.Module):
         batch_size, seq_len = history_times.shape
 
         time_deltas = torch.tensor([list(context_seq.inter_times) for context_seq in context_seqs]).to(device)
-        # time_deltas = torch.zeros_like(history_times).to(device)
-        # time_deltas[:, 1:] = torch.abs(history_times[:, 1:] - history_times[:, :-1])
         
         events = [[] for _ in range(batch_size)]
         event_idx = 1
         
-        for i in range(forecast_horizon):
+        for step in range(forecast_horizon):
             times_tensor = torch.tensor(history_times, dtype=torch.float32, device=device)
             types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
             time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
@@ -243,36 +262,53 @@ class SurFModel(nn.Module):
 
             all_type_embeddings = self.type_embedding.weight
         
-            # compute dot product between outputs and all_type_embeddings for every combination
+            # Type prediction: model output at last position predicts next type
             type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1))
-            next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size,)
+            next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size, 1)
 
-            lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, max_len)
+            lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, seq_len)
 
-            lambda_sum = torch.clamp(lambdas[:, 1:] + lambdas[:, :-1], min=self.epsilon)[:, -1:]  # (batch_size, 1)
-    
-            lambdas = lambdas[:, -1:]  # (batch_size, 1)
+            # Starting intensity for next interval: model output at last position
+            lambda_last = lambdas[:, -1:]  # (batch_size, 1)
 
-            u = torch.rand(lambdas.shape).to(device)
-            z = -torch.log(u).to(device)
+            # Estimate slope from last two intensity predictions
+            if history_times.shape[1] >= 2:
+                lambda_prev = lambdas[:, -2:-1]  # (batch_size, 1)
+                tau_last = (history_times[:, -1:] - history_times[:, -2:-1]).clamp(min=self.epsilon)
+                alpha = (lambda_last - lambda_prev) / tau_last  # (batch_size, 1)
+            else:
+                alpha = torch.zeros_like(lambda_last)
 
-            inter_times = z / (2 * lambda_sum)
-            # inter_times = (lambda_diff * history_times[:, -1:] - z) / lambda_sum
+            # Sample z = -log(U) where U ~ Uniform(0,1)
+            u = torch.rand(lambda_last.shape, device=device).clamp(min=self.epsilon)
+            z = -torch.log(u)
 
-            inter_times = torch.where(inter_times < 0, z / lambdas, inter_times)
+            # Quadratic formula: Δt = (-λ + sqrt(λ² + 2α·z)) / α
+            discriminant = lambda_last ** 2 + 2 * alpha * z
 
-            inter_times = torch.clamp(inter_times, self.epsilon, None)
+            # Use quadratic when |α| > ε and discriminant > 0
+            use_quadratic = (alpha.abs() > self.epsilon) & (discriminant > 0)
+            
+            # Quadratic solution (clamped for safety)
+            safe_discriminant = discriminant.clamp(min=0.0)
+            safe_alpha = torch.where(alpha.abs() > self.epsilon, alpha, 
+                                     torch.full_like(alpha, self.epsilon))
+            inter_times_quadratic = (-lambda_last + torch.sqrt(safe_discriminant)) / safe_alpha
 
-            next_times = history_times[:, -1:] + inter_times # (batch_size, max_len-1)
+            # Constant intensity fallback: Δt = z / λ
+            inter_times_constant = z / lambda_last
 
-            # print(next_times.shape, next_types.shape, inter_times.shape, history_times[:, -1].shape)
+            inter_times = torch.where(use_quadratic, inter_times_quadratic, inter_times_constant)
+            inter_times = inter_times.clamp(min=self.epsilon)
 
-            for i in range(batch_size):
-                events[i].append({
+            next_times = history_times[:, -1:] + inter_times  # (batch_size, 1)
+
+            for b in range(batch_size):
+                events[b].append({
                     'idx_event': event_idx,
-                    'type_event': next_types[i].item(),
-                    'time_since_start': next_times[i].item(),
-                    'time_since_last_event': inter_times[i].item()
+                    'type_event': next_types[b].item(),
+                    'time_since_start': next_times[b].item(),
+                    'time_since_last_event': inter_times[b].item()
                 })
 
             history_times = torch.cat([history_times, next_times.to(device)], dim=1).to(history_times)
