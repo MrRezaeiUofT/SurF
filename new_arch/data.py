@@ -112,6 +112,77 @@ class PoissonIntensity(IntensityFunction):
     def compute_intensity(self, t):
         return np.full_like(t, self.rate, dtype=float)
 
+
+class SparseSpikeIntensity(IntensityFunction):
+    """Few, well-separated sharp spikes — low rate most of the time, rare high peaks"""
+    def __init__(self, type_idx: int, config: DictConfig):
+        super().__init__(type_idx, config)
+        self.base_rate = 0.2
+        n = getattr(config, 'num_event_types', 3)
+        # 1–2 peaks per type, type-specific locations
+        np.random.seed(42 + type_idx)
+        num_peaks = 2
+        self.peak_centers = np.sort(np.random.uniform(1.0, getattr(config, 'duration', 10.0) - 1.0, num_peaks))
+        self.peak_rate = [18.0, 22.0, 15.0][type_idx % 3]
+        self.peak_width = 0.15  # narrow = sparse sharp spikes
+
+    def compute_intensity(self, t):
+        rates = np.full_like(t, self.base_rate, dtype=float)
+        for center in self.peak_centers:
+            gaussian = np.exp(-0.5 * ((t - center) / self.peak_width) ** 2)
+            rates += (self.peak_rate - self.base_rate) * gaussian
+        return rates
+
+
+class DenseSpikeIntensity(IntensityFunction):
+    """Many frequent spikes — high rate with many peaks"""
+    def __init__(self, type_idx: int, config: DictConfig):
+        super().__init__(type_idx, config)
+        self.base_rate = 2.0
+        duration = getattr(config, 'duration', 10.0)
+        # Many peaks: ~5–8 per type
+        num_peaks = 5 + (type_idx % 4)
+        self.peak_centers = np.linspace(0.4, duration - 0.4, num_peaks)
+        self.peak_rate = [12.0, 14.0, 10.0][type_idx % 3]
+        self.peak_width = 0.35  # wider overlap = dense activity
+
+    def compute_intensity(self, t):
+        rates = np.full_like(t, self.base_rate, dtype=float)
+        for center in self.peak_centers:
+            gaussian = np.exp(-0.5 * ((t - center) / self.peak_width) ** 2)
+            rates += (self.peak_rate - self.base_rate) * gaussian
+        return rates
+
+
+class TypePerPeriodIntensity(IntensityFunction):
+    """One type dominant per time period: type 0 in [0,T/3), type 1 in [T/3,2T/3), type 2 in [2T/3,T]"""
+    def __init__(self, type_idx: int, config: DictConfig):
+        super().__init__(type_idx, config)
+        duration = getattr(config, 'duration', 10.0)
+        n = getattr(config, 'num_event_types', 3)
+        self.period_length = duration / n
+        self.my_start = type_idx * self.period_length
+        self.my_end = (type_idx + 1) * self.period_length
+        self.peak_rate = 20.0
+        self.ramp = 0.3  # smooth transition at boundaries
+
+    def compute_intensity(self, t):
+        # High in [my_start, my_end], low elsewhere with smooth ramps
+        rates = np.zeros_like(t, dtype=float)
+        inside = (t >= self.my_start) & (t <= self.my_end)
+        before = t < self.my_start
+        after = t > self.my_end
+        rates[inside] = self.peak_rate
+        # Ramp up
+        ramp_up = (t - (self.my_start - self.ramp)) / self.ramp
+        ramp_up = np.clip(ramp_up, 0, 1)
+        rates[before] = self.peak_rate * ramp_up[before]
+        # Ramp down
+        ramp_down = (self.my_end + self.ramp - t) / self.ramp
+        ramp_down = np.clip(ramp_down, 0, 1)
+        rates[after] = self.peak_rate * ramp_down[after]
+        return np.maximum(rates, 0.1)
+
 class MultiTypeSequenceGenerator:
     """Generate sequences using thinning algorithm with type-specific intensities"""
     def __init__(self, config: DictConfig, intensity_class):
@@ -196,7 +267,10 @@ class MultiDomainTPPDataLoader:
             'bursty': BurstyIntensity,
             'decay': DecayIntensity,
             'accel': AccelIntensity,
-            'poisson': PoissonIntensity
+            'poisson': PoissonIntensity,
+            'sparse_spike': SparseSpikeIntensity,
+            'dense_spike': DenseSpikeIntensity,
+            'type_per_period': TypePerPeriodIntensity,
         }
         
     def load_domain(self, domain_name: str):

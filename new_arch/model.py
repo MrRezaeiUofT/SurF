@@ -127,6 +127,19 @@ class SurFModel(nn.Module):
             nn.Linear(pred_net_hidden_dim, 1)
         )
 
+        # Slope network (α): piecewise-linear intensity λ(t) = λ + α·(t - t_start)
+        # Integral ∫ λ(s)ds = λ·τ + 0.5·α·τ² over interval of length τ
+        self.slope_net = nn.Sequential(
+            nn.Linear(d_model, pred_net_hidden_dim * 2),
+            nn.LayerNorm(pred_net_hidden_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(pred_net_hidden_dim * 2, pred_net_hidden_dim),
+            nn.LayerNorm(pred_net_hidden_dim),
+            nn.GELU(),
+            nn.Linear(pred_net_hidden_dim, 1)
+        )
+
 # 0, t1, ..., tN
 # lambda1: 0
 # lambda2: 0, t1
@@ -176,7 +189,7 @@ class SurFModel(nn.Module):
             eos_mask (Optional[torch.Tensor]): Optional end-of-sequence mask for transformer.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor]: Type logits and intensity predictions.
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Type logits, intensity predictions, and slope (α) predictions.
         """
         # print("In forward pass of SurFModel. Shapes:")
         # print(f"abs_time_seq: {abs_time_seq.shape}")
@@ -210,8 +223,10 @@ class SurFModel(nn.Module):
 
         # Intensity prediction
         intensity_preds = self.intensity_net(x) # (batch_size, seq_len, 1)
+        # Slope (α) for piecewise-linear intensity
+        slope_preds = self.slope_net(x)  # (batch_size, seq_len, 1)
 
-        return type_logits, intensity_preds
+        return type_logits, intensity_preds, slope_preds
     
     def unfreeze_all(self):
         """Unfreeze all parameters"""
@@ -220,7 +235,7 @@ class SurFModel(nn.Module):
 
 
     @torch.no_grad()
-    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int) -> List[EventSequence]:
+    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int, verbose: bool = False) -> List[EventSequence]:
         """
         Autoregressive forecasting using inverse transform sampling (Equation 6).
         
@@ -252,7 +267,7 @@ class SurFModel(nn.Module):
             types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
             time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
             causal_mask = torch.triu(torch.ones((times_tensor.shape[1], times_tensor.shape[1]), device=device), diagonal=1).bool()
-            type_outputs, lambdas = self.forward(
+            type_outputs, lambdas, alphas = self.forward(
                 abs_time_seq=times_tensor.unsqueeze(-1),
                 inter_time_seq=time_deltas_tensor.unsqueeze(-1),
                 type_seq=types_tensor,
@@ -267,17 +282,11 @@ class SurFModel(nn.Module):
             next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size, 1)
 
             lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, seq_len)
+            alphas = alphas.squeeze(-1)  # (batch_size, seq_len); no clamp to allow negative slope
 
-            # Starting intensity for next interval: model output at last position
+            # Starting intensity and slope for next interval: model output at last position
             lambda_last = lambdas[:, -1:]  # (batch_size, 1)
-
-            # Estimate slope from last two intensity predictions
-            if history_times.shape[1] >= 2:
-                lambda_prev = lambdas[:, -2:-1]  # (batch_size, 1)
-                tau_last = (history_times[:, -1:] - history_times[:, -2:-1]).clamp(min=self.epsilon)
-                alpha = (lambda_last - lambda_prev) / tau_last  # (batch_size, 1)
-            else:
-                alpha = torch.zeros_like(lambda_last)
+            alpha = alphas[:, -1:]  # (batch_size, 1)
 
             # Sample z = -log(U) where U ~ Uniform(0,1)
             u = torch.rand(lambda_last.shape, device=device).clamp(min=self.epsilon)
@@ -315,7 +324,8 @@ class SurFModel(nn.Module):
             history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).to(device)], dim=1).to(history_types)
             time_deltas = torch.cat([time_deltas, inter_times.to(device)], dim=1).to(time_deltas)
             event_idx += 1
-            print(f"Forecasted event {event_idx-1} / {forecast_horizon}")
+            if verbose:
+                print(f"Forecasted event {event_idx-1} / {forecast_horizon}")
         
         event_sequences = [EventSequence(evts) for evts in events]
         
