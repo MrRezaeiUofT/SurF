@@ -1,5 +1,5 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/losses_experiment/only_mle_retweet_v2
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/trig_temporal_encoding/mle_type_and_forecast
 domains:
   - taxi
   - stackoverflow
@@ -19,7 +19,7 @@ freeze_foundation: false
 loss_type: mle  # options: mle, matching
 lambda_func_form: linear  # options: exp, linear
 
-pretrain_epochs: 75
+pretrain_epochs: 100
 pretrain_lr: 0.001
 pretrain_min_lr: 1e-6 # note that this is the min_eta param for CosineAnnealingLR
 pretrain_patience: 10
@@ -28,6 +28,7 @@ pretrain_perform_early_stopping: true
 
 finetune_epochs: 100
 finetune_lr: 0.001
+backbone_lr_factor: 0.0 # multiplier for the learning rate of the backbone during finetuning
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0
 finetune_warmup_total_iters: 5
@@ -38,18 +39,18 @@ finetune_perform_early_stopping: true
 
 batch_size: 256
 weight_decay: 0.00002
-type_loss_weight: 0
-forecast_loss_weight: 0
+type_loss_weight: 1
+forecast_loss_weight: 1
 variance_loss_weight: 0
 mask_prob: 0.0
 device: cuda
 random_seed: 42
-pretrain: true
+pretrain: false
 finetune: true
 
-long_horizon:
-  perform_long_horizon_loss: true
-  split: [0.4, 0.3, 0.2, 0.1] # proportion of loss term for horizons 2, 3 ,4, 5
-  restart_window: 0 # how often the long horizon scheduler should be restarted during training. 0 means no restart, -1 means restart every epoch, n means restart every n epochs
+# long_horizon:
+#   perform_long_horizon_loss: true
+#   split: [0.4, 0.3, 0.2, 0.1] # proportion of loss term for horizons 2, 3 ,4, 5
+#   restart_window: 0 # how often the long horizon scheduler should be restarted during training. 0 means no restart, -1 means restart every epoch, n means restart every n epochs
 
 epsilon: 1e-4
