@@ -21,14 +21,15 @@ from data import EventSequence
 warnings.filterwarnings('ignore')
 
 
+# =============================================================================
+# Temporal Encoding (unchanged)
+# =============================================================================
+
 class TemporalEncoding(nn.Module):
     """Learnable sinusoidal temporal encoding for continuous time.
     
     Maps a scalar time value to a d_model-dimensional embedding using
     learned frequency bases:  t → Linear(1, d/2) → [sin(·), cos(·)]
-    
-    This captures multi-scale temporal patterns far better than a plain MLP
-    from a single scalar, and is the standard approach in TPP transformers.
     """
     def __init__(self, d_model: int, dropout: float = 0.0):
         super().__init__()
@@ -39,13 +40,180 @@ class TemporalEncoding(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, t):
-        # t: (batch, seq_len, 1)
-        phase = self.freq(t)                                       # (batch, seq_len, d/2)
-        emb = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1)  # (batch, seq_len, d)
+        phase = self.freq(t)
+        emb = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1)
         return self.drop(self.norm(self.proj(emb)))
 
 
+# =============================================================================
+# NEW: Mixture-of-Exponentials intensity head
+# Replaces intensity_net + slope_net
+# =============================================================================
+
+class MixtureOfExponentialsHead(nn.Module):
+    """Predicts mixture-of-exponentials intensity parameters.
+    
+    Parameterizes the intensity between events as:
+        λ(s | H) = Σ_{j=1}^{J} w_j · exp(-γ_j · (s - t_prev))
+    
+    Properties:
+    - Guaranteed positivity (sum of positive terms — no clamping needed)
+    - Exact closed-form integral: Σ_j (w_j / γ_j) · (1 - exp(-γ_j · τ))
+    - Multi-scale dynamics (each component captures a different timescale)
+    - Naturally models excitation + decay (Hawkes-like)
+    """
+    def __init__(self, d_model: int, hidden_dim: int, num_components: int = 6, dropout: float = 0.1):
+        super().__init__()
+        self.num_components = num_components
+        
+        self.shared_net = nn.Sequential(
+            nn.Linear(d_model, hidden_dim * 2),
+            nn.LayerNorm(hidden_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        
+        self.weight_head = nn.Linear(hidden_dim, num_components)
+        self.rate_head = nn.Linear(hidden_dim, num_components)
+        
+        # Initialize rates to span multiple timescales
+        # After softplus these become γ ≈ [0.13, 0.5, 1.4, 3.5, 12, 55, 100+]
+        with torch.no_grad():
+            init_rates = torch.linspace(-2.0, 4.0, num_components)
+            self.rate_head.bias.copy_(init_rates)
+            self.weight_head.bias.fill_(0.0)
+    
+    def forward(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            h: (batch, seq_len, d_model) transformer output
+        Returns:
+            weights: (batch, seq_len, J) positive mixture weights w_j > 0
+            rates:   (batch, seq_len, J) positive decay rates γ_j > 0
+        """
+        feat = self.shared_net(h)
+        weights = F.softplus(self.weight_head(feat))        # w_j > 0
+        rates = F.softplus(self.rate_head(feat)) + 1e-6     # γ_j > 0 (avoid /0)
+        return weights, rates
+
+
+# =============================================================================
+# NEW: MoE intensity utility functions
+# =============================================================================
+
+def moe_intensity_at_tau(weights: torch.Tensor, rates: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
+    """λ(τ) = Σ_j w_j · exp(-γ_j · τ)"""
+    if tau.dim() == 2:
+        tau = tau.unsqueeze(-1)
+    return (weights * torch.exp(-rates * tau)).sum(dim=-1)
+
+
+def moe_integral(weights: torch.Tensor, rates: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
+    """∫_0^τ λ(s) ds = Σ_j (w_j / γ_j) · (1 - exp(-γ_j · τ))"""
+    if tau.dim() == 2:
+        tau = tau.unsqueeze(-1)
+    return ((weights / rates) * (1.0 - torch.exp(-rates * tau))).sum(dim=-1)
+
+
+# =============================================================================
+# NEW: Loss functions for MoE intensity
+# =============================================================================
+
+def moe_mle_loss(
+    weights: torch.Tensor,        # (batch, N, J)
+    rates: torch.Tensor,           # (batch, N, J)
+    tau: torch.Tensor,             # (batch, N) inter-arrival times
+    mask: Optional[torch.Tensor] = None,
+    T_remaining: Optional[torch.Tensor] = None,
+    weights_last: Optional[torch.Tensor] = None,
+    rates_last: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Exact MLE loss for mixture-of-exponentials intensity.
+    
+    L = Σ_i [ Σ_j (w_j^i / γ_j^i)(1 - exp(-γ_j^i · τ_i)) ]   (integral / survival)
+      - Σ_i log[ Σ_j w_j^i · exp(-γ_j^i · τ_i) ]               (log-intensity at event)
+      + survival term for [t_N, T]
+    """
+    # Integral term: ∫ λ(s) ds over each inter-event interval
+    integral = moe_integral(weights, rates, tau)                    # (batch, N)
+    
+    # Log-intensity at each event: log λ(τ_i)
+    intensity_at_event = moe_intensity_at_tau(weights, rates, tau)  # (batch, N)
+    log_intensity = torch.log(intensity_at_event.clamp(min=1e-8))   # (batch, N)
+    
+    # Apply mask for padding
+    if mask is not None:
+        integral = integral * mask
+        log_intensity = log_intensity * mask
+    
+    # Survival term for [t_N, T]
+    survival = torch.zeros(tau.shape[0], device=tau.device)
+    if T_remaining is not None and weights_last is not None and rates_last is not None:
+        T_rem = T_remaining.unsqueeze(-1)                           # (batch, 1)
+        survival = ((weights_last / rates_last) * (1.0 - torch.exp(-rates_last * T_rem))).sum(dim=-1)
+    
+    # NLL = Σ integrals + survival - Σ log_intensities
+    nll = integral.sum(dim=-1) + survival - log_intensity.sum(dim=-1)  # (batch,)
+    return nll.mean()
+
+
+def moe_matching_loss(
+    weights: torch.Tensor,
+    rates: torch.Tensor,
+    tau: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    T_remaining: Optional[torch.Tensor] = None,
+    weights_last: Optional[torch.Tensor] = None,
+    rates_last: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Intensity matching loss (TRT-based).
+    
+    By Time Rescaling Theorem, Δz_i = ∫ λ(s)ds should be Exp(1) → E[Δz_i] = 1.
+    L_match = Σ_i (Δz_i - 1)²
+    """
+    integral = moe_integral(weights, rates, tau)
+    
+    if mask is not None:
+        deviation = (integral - 1.0) ** 2 * mask
+        num_events = mask.sum().clamp(min=1.0)
+    else:
+        deviation = (integral - 1.0) ** 2
+        num_events = torch.tensor(tau.numel(), dtype=tau.dtype, device=tau.device)
+    
+    loss = deviation.sum() / num_events
+    
+    if T_remaining is not None and weights_last is not None and rates_last is not None:
+        T_rem = T_remaining.unsqueeze(-1)
+        surv = ((weights_last / rates_last) * (1.0 - torch.exp(-rates_last * T_rem))).sum(dim=-1)
+        loss = loss + (surv ** 2).mean()
+    
+    return loss
+
+
+# =============================================================================
+# SurFModel — updated with MoE intensity
+# =============================================================================
+
 class SurFModel(nn.Module):
+    """SurF model with Mixture-of-Exponentials intensity.
+    
+    Changes from the piecewise-linear version:
+    ─────────────────────────────────────────────
+    REMOVED:
+        - self.intensity_net   (nn.Sequential → scalar λ)
+        - self.slope_net       (nn.Sequential → scalar α)
+    
+    ADDED:
+        - self.intensity_head  (MixtureOfExponentialsHead → weights w_j, rates γ_j)
+        - self.compute_loss()  (handles MLE / matching / hybrid loss)
+    
+    CHANGED:
+        - forward() returns (type_logits, weights, rates) instead of (type_logits, intensity, slope)
+        - forecast_sequence() uses Newton's method instead of quadratic formula
+    """
     def __init__(self, 
                  num_types: int, 
                  time_embedding_dim: int,
@@ -55,9 +223,11 @@ class SurFModel(nn.Module):
                  transformer_layers: int = 6,
                  transformer_heads: int = 8,
                  dropout: float = 0.1,
-                 epsilon: float = 1e-4):
+                 epsilon: float = 1e-4,
+                 num_mix_components: int = 6):
         super(SurFModel, self).__init__()
         self.epsilon = epsilon
+        self.num_mix_components = num_mix_components
 
         # Learnable time normalization parameters
         self.register_buffer('abs_time_mean', torch.tensor(0.0))
@@ -66,18 +236,15 @@ class SurFModel(nn.Module):
         self.register_buffer('inter_time_std', torch.tensor(1.0))
         
         # Type embedding
-
         self.type_embedding = nn.Embedding(num_types, type_embedding_dim)
 
         # Temporal encodings (learnable sinusoidal bases)
         self.absolute_time_embedding = TemporalEncoding(time_embedding_dim, dropout=dropout * 0.5)
-
         d_time = time_embedding_dim // 2
         self.dtime = d_time
         self.inter_time_embedding = TemporalEncoding(d_time, dropout=dropout)
 
-        # Transformer Encoder Layers
-
+        # Transformer Encoder
         d_model = time_embedding_dim + type_embedding_dim + d_time
         self.d_model = d_model
 
@@ -89,13 +256,11 @@ class SurFModel(nn.Module):
             batch_first=True,
             norm_first=True
         )
-
         self.transformer_encoder = nn.TransformerEncoder(
             transformer_encoder_layer, num_layers=transformer_layers
         )
 
-        # Type predictor
-
+        # Type predictor (unchanged)
         self.type_net = nn.Sequential(
             nn.Linear(d_model, pred_net_hidden_dim),
             nn.LayerNorm(pred_net_hidden_dim),
@@ -104,71 +269,36 @@ class SurFModel(nn.Module):
             nn.Linear(pred_net_hidden_dim, type_embedding_dim)
         )
 
-        # self.type_net = nn.Sequential(
-        #     nn.Linear(hidden_dim, hidden_dim * 2),
-        #     nn.LayerNorm(hidden_dim * 2),
-        #     nn.GELU(),
-        #     nn.Dropout(transformer_dropout),
-        #     nn.Linear(hidden_dim * 2, hidden_dim),
-        #     nn.LayerNorm(hidden_dim),
-        #     nn.GELU(),
-        #     nn.Linear(hidden_dim, hidden_dim)
-        # )
-
-       # Intensity network
-        self.intensity_net = nn.Sequential(
-            nn.Linear(d_model, pred_net_hidden_dim * 2),
-            nn.LayerNorm(pred_net_hidden_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(pred_net_hidden_dim * 2, pred_net_hidden_dim),
-            nn.LayerNorm(pred_net_hidden_dim),
-            nn.GELU(),
-            nn.Linear(pred_net_hidden_dim, 1)
+        # ── NEW: replaces intensity_net + slope_net ──
+        self.intensity_head = MixtureOfExponentialsHead(
+            d_model=d_model,
+            hidden_dim=pred_net_hidden_dim,
+            num_components=num_mix_components,
+            dropout=dropout,
         )
 
-        # Slope network (α): piecewise-linear intensity λ(t) = λ + α·(t - t_start)
-        # Integral ∫ λ(s)ds = λ·τ + 0.5·α·τ² over interval of length τ
-        self.slope_net = nn.Sequential(
-            nn.Linear(d_model, pred_net_hidden_dim * 2),
-            nn.LayerNorm(pred_net_hidden_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(pred_net_hidden_dim * 2, pred_net_hidden_dim),
-            nn.LayerNorm(pred_net_hidden_dim),
-            nn.GELU(),
-            nn.Linear(pred_net_hidden_dim, 1)
-        )
-
-# 0, t1, ..., tN
-# lambda1: 0
-# lambda2: 0, t1
-# lambda_n: 0, t1, .., tN-1
-# lambdan+1: 0, t1, .., tN -> slope
-# lambdas: t1, .., tN, lambdan+1 (slope at tN)
-# tN and T slope
+    # ─────────────────────────────────────────────────────────────
+    # Time normalization (unchanged)
+    # ─────────────────────────────────────────────────────────────
 
     def set_time_statistics(self, abs_times: torch.Tensor, inter_times: torch.Tensor):
-        """Call this once on training data before training"""
-        # Use log-transform then compute stats
         log_abs = torch.log1p(abs_times)
         log_inter = torch.log1p(inter_times)
-        
         self.abs_time_mean = log_abs.mean()
         self.abs_time_std = log_abs.std() + 1e-8
         self.inter_time_mean = log_inter.mean()
         self.inter_time_std = log_inter.std() + 1e-8
     
     def normalize_times(self, abs_time_seq, inter_time_seq):
-        # Log transform
         abs_time_seq = torch.log1p(abs_time_seq)
         inter_time_seq = torch.log1p(inter_time_seq)
-        
-        # Standardize to mean=0, std=1
         abs_time_seq = (abs_time_seq - self.abs_time_mean) / self.abs_time_std
         inter_time_seq = (inter_time_seq - self.inter_time_mean) / self.inter_time_std
-        
         return abs_time_seq, inter_time_seq
+
+    # ─────────────────────────────────────────────────────────────
+    # Forward (CHANGED: returns weights, rates instead of λ, α)
+    # ─────────────────────────────────────────────────────────────
 
     def forward(self, 
                 abs_time_seq: torch.Tensor, 
@@ -176,163 +306,114 @@ class SurFModel(nn.Module):
                 type_seq: torch.Tensor, 
                 causal_mask: Optional[torch.Tensor] = None,
                 src_key_padding_mask: Optional[torch.Tensor] = None,
-               ) -> Tuple[torch.Tensor, torch.Tensor]:
+               ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Forward pass of the SurFModel.
-
         Args:
-            type_seq (torch.Tensor): Tensor of shape (batch_size, seq_len) containing type indices.
-            abs_time_seq (torch.Tensor): Tensor of shape (batch_size, seq_len, 1) containing absolute times.
-            inter_time_seq (torch.Tensor): Tensor of shape (batch_size, seq_len, 1) containing inter-event times.
-            attention_mask (Optional[torch.Tensor]): Optional attention mask for transformer.
-            causal_mask (Optional[torch.Tensor]): Optional causal mask for transformer.
-            eos_mask (Optional[torch.Tensor]): Optional end-of-sequence mask for transformer.
+            abs_time_seq:  (batch, seq_len, 1)
+            inter_time_seq: (batch, seq_len, 1)
+            type_seq:       (batch, seq_len)
+            causal_mask / src_key_padding_mask: optional masks
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: Type logits, intensity predictions, and slope (α) predictions.
+            type_logits: (batch, seq_len, type_embedding_dim)
+            weights:     (batch, seq_len, J) mixture weights w_j > 0
+            rates:       (batch, seq_len, J) decay rates γ_j > 0
         """
-        # print("In forward pass of SurFModel. Shapes:")
-        # print(f"abs_time_seq: {abs_time_seq.shape}")
-        # print(f"inter_time_seq: {inter_time_seq.shape}")
-        # print(f"type_seq: {type_seq.shape}")
-        # print(f"attention_mask: {attention_mask.shape if attention_mask is not None else 'None'}")
-        # print(f"causal_mask: {causal_mask.shape if causal_mask is not None else 'None'}")
-        # print(f"eos_mask: {eos_mask.shape if eos_mask is not None else 'None'}")
-
-
         abs_time_seq, inter_time_seq = self.normalize_times(abs_time_seq, inter_time_seq)
-        # Type embedding
-        type_emb = self.type_embedding(type_seq) # (batch_size, seq_len, type_embedding_dim)
 
-        # Absolute time embedding
-        abs_time_emb = self.absolute_time_embedding(abs_time_seq) # (batch_size, seq_len, time_embedding_dim)
+        type_emb = self.type_embedding(type_seq)
+        abs_time_emb = self.absolute_time_embedding(abs_time_seq)
+        inter_time_emb = self.inter_time_embedding(inter_time_seq)
 
-        # Inter-event time embedding
-        inter_time_emb = self.inter_time_embedding(inter_time_seq) # (batch_size, seq_len, d_time)
+        history_input = torch.cat([type_emb, abs_time_emb, inter_time_emb], dim=-1)
+        x = self.transformer_encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask)
 
-        # Combine embeddings
-        history_input = torch.concat([type_emb, abs_time_emb, inter_time_emb], dim=-1) # (batch_size, seq_len, d_model)
-                                                                                        # where d_model = type_embedding_dim + time_embedding_dim + d_time
+        type_logits = self.type_net(x)
+        weights, rates = self.intensity_head(x)
 
-        # Transformer encoding
+        return type_logits, weights, rates
 
-        x = self.transformer_encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask) # (batch_size, seq_len, d_model)
+    # ─────────────────────────────────────────────────────────────
+    # NEW: Unified loss computation
+    # ─────────────────────────────────────────────────────────────
 
-        # Type prediction
-        type_logits = self.type_net(x) # (batch_size, seq_len, type_embedding_dim)
+    def compute_loss(self,
+                     type_logits: torch.Tensor,
+                     weights: torch.Tensor,
+                     rates: torch.Tensor,
+                     target_types: torch.Tensor,
+                     tau: torch.Tensor,
+                     mask: Optional[torch.Tensor] = None,
+                     T_remaining: Optional[torch.Tensor] = None,
+                     loss_type: str = 'mle',
+                     type_loss_weight: float = 1.0,
+                     ) -> Dict[str, torch.Tensor]:
+        """Compute combined temporal + type loss.
+        
+        Teacher-forcing: position i's output predicts the interval (t_i, t_{i+1}].
+        So we shift: weights/rates from [0..N-2] predict tau at [1..N-1].
+        """
+        # Shift for next-event prediction
+        pred_weights = weights[:, :-1, :]   # (batch, N-1, J)
+        pred_rates = rates[:, :-1, :]       # (batch, N-1, J)
+        target_tau = tau[:, 1:]             # (batch, N-1)
+        pred_mask = mask[:, 1:] if mask is not None else None
+        
+        last_weights = weights[:, -1, :]    # (batch, J) for survival
+        last_rates = rates[:, -1, :]        # (batch, J)
+        
+        # ── Temporal loss ──
+        if loss_type == 'mle':
+            temporal_loss = moe_mle_loss(
+                pred_weights, pred_rates, target_tau, pred_mask,
+                T_remaining, last_weights, last_rates)
+        elif loss_type == 'matching':
+            temporal_loss = moe_matching_loss(
+                pred_weights, pred_rates, target_tau, pred_mask,
+                T_remaining, last_weights, last_rates)
+        elif loss_type == 'hybrid':
+            temporal_loss = moe_mle_loss(
+                pred_weights, pred_rates, target_tau, pred_mask,
+                T_remaining, last_weights, last_rates
+            ) + 0.1 * moe_matching_loss(
+                pred_weights, pred_rates, target_tau, pred_mask,
+                T_remaining, last_weights, last_rates)
+        else:
+            raise ValueError(f"Unknown loss_type: {loss_type}")
+        
+        # ── Type loss (unchanged logic) ──
+        all_type_emb = self.type_embedding.weight
+        type_scores = torch.matmul(type_logits[:, :-1, :], all_type_emb.T)
+        type_targets = target_types[:, 1:]
+        
+        if pred_mask is not None:
+            type_loss = F.cross_entropy(
+                type_scores.reshape(-1, all_type_emb.shape[0]),
+                type_targets.reshape(-1),
+                reduction='none')
+            type_loss = (type_loss * pred_mask.reshape(-1)).sum() / pred_mask.sum().clamp(min=1.0)
+        else:
+            type_loss = F.cross_entropy(
+                type_scores.reshape(-1, all_type_emb.shape[0]),
+                type_targets.reshape(-1))
+        
+        total_loss = temporal_loss + type_loss_weight * type_loss
+        
+        return {
+            'total_loss': total_loss,
+            'temporal_loss': temporal_loss.detach(),
+            'type_loss': type_loss.detach(),
+        }
 
-        # Intensity prediction
-        intensity_preds = self.intensity_net(x) # (batch_size, seq_len, 1)
-        # Slope (α) for piecewise-linear intensity
-        slope_preds = self.slope_net(x)  # (batch_size, seq_len, 1)
+    # ─────────────────────────────────────────────────────────────
+    # Utilities (unchanged)
+    # ─────────────────────────────────────────────────────────────
 
-        return type_logits, intensity_preds, slope_preds
-    
     def unfreeze_all(self):
-        """Unfreeze all parameters"""
         for param in self.parameters():
             param.requires_grad = True
 
-
-    @torch.no_grad()
-    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int, verbose: bool = False) -> List[EventSequence]:
-        """
-        Autoregressive forecasting using inverse transform sampling (Equation 6).
-        
-        For piecewise-linear intensity, the inter-arrival time is sampled by solving:
-            λ·Δt + 0.5·α·Δt² = -log(U)
-        
-        Solution (quadratic formula):
-            Δt = (-λ + sqrt(λ² + 2α·z)) / α   when |α| > ε
-            Δt = z / λ                          when |α| ≤ ε  (constant intensity)
-        
-        where z = -log(U), U ~ Uniform(0,1).
-        The slope α is estimated from the last two intensity predictions.
-        """
-        self.eval()
-        device = next(self.parameters()).device
-
-        history_times = torch.tensor([list(context_seq.times) for context_seq in context_seqs]).to(device)
-        history_types = torch.tensor([list(context_seq.types) for context_seq in context_seqs]).to(device)
-
-        batch_size, seq_len = history_times.shape
-
-        time_deltas = torch.tensor([list(context_seq.inter_times) for context_seq in context_seqs]).to(device)
-        
-        events = [[] for _ in range(batch_size)]
-        event_idx = 1
-        
-        for step in range(forecast_horizon):
-            times_tensor = torch.tensor(history_times, dtype=torch.float32, device=device)
-            types_tensor = torch.tensor(history_types, dtype=torch.long, device=device)
-            time_deltas_tensor = torch.tensor(time_deltas, dtype=torch.float32, device=device)
-            causal_mask = torch.triu(torch.ones((times_tensor.shape[1], times_tensor.shape[1]), device=device), diagonal=1).bool()
-            type_outputs, lambdas, alphas = self.forward(
-                abs_time_seq=times_tensor.unsqueeze(-1),
-                inter_time_seq=time_deltas_tensor.unsqueeze(-1),
-                type_seq=types_tensor,
-                causal_mask=causal_mask,
-                src_key_padding_mask=None
-            )
-
-            all_type_embeddings = self.type_embedding.weight
-        
-            # Type prediction: model output at last position predicts next type
-            type_logits = torch.bmm(type_outputs, all_type_embeddings.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1))
-            next_types = type_logits.argmax(dim=-1)[:, -1:]  # (batch_size, 1)
-
-            lambdas = lambdas.squeeze(-1).clamp(min=self.epsilon)  # (batch_size, seq_len)
-            alphas = alphas.squeeze(-1)  # (batch_size, seq_len); no clamp to allow negative slope
-
-            # Starting intensity and slope for next interval: model output at last position
-            lambda_last = lambdas[:, -1:]  # (batch_size, 1)
-            alpha = alphas[:, -1:]  # (batch_size, 1)
-
-            # Sample z = -log(U) where U ~ Uniform(0,1)
-            u = torch.rand(lambda_last.shape, device=device).clamp(min=self.epsilon)
-            z = -torch.log(u)
-
-            # Quadratic formula: Δt = (-λ + sqrt(λ² + 2α·z)) / α
-            discriminant = lambda_last ** 2 + 2 * alpha * z
-
-            # Use quadratic when |α| > ε and discriminant > 0
-            use_quadratic = (alpha.abs() > self.epsilon) & (discriminant > 0)
-            
-            # Quadratic solution (clamped for safety)
-            safe_discriminant = discriminant.clamp(min=0.0)
-            safe_alpha = torch.where(alpha.abs() > self.epsilon, alpha, 
-                                     torch.full_like(alpha, self.epsilon))
-            inter_times_quadratic = (-lambda_last + torch.sqrt(safe_discriminant)) / safe_alpha
-
-            # Constant intensity fallback: Δt = z / λ
-            inter_times_constant = z / lambda_last
-
-            inter_times = torch.where(use_quadratic, inter_times_quadratic, inter_times_constant)
-            inter_times = inter_times.clamp(min=self.epsilon)
-
-            next_times = history_times[:, -1:] + inter_times  # (batch_size, 1)
-
-            for b in range(batch_size):
-                events[b].append({
-                    'idx_event': event_idx,
-                    'type_event': next_types[b].item(),
-                    'time_since_start': next_times[b].item(),
-                    'time_since_last_event': inter_times[b].item()
-                })
-
-            history_times = torch.cat([history_times, next_times.to(device)], dim=1).to(history_times)
-            history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).to(device)], dim=1).to(history_types)
-            time_deltas = torch.cat([time_deltas, inter_times.to(device)], dim=1).to(time_deltas)
-            event_idx += 1
-            if verbose:
-                print(f"Forecasted event {event_idx-1} / {forecast_horizon}")
-        
-        event_sequences = [EventSequence(evts) for evts in events]
-        
-        return event_sequences
-    
     def init_weights(self, type='kaiming'):
-        """Initialize model weights"""
         for name, param in self.named_parameters():
             if 'weight' in name and param.dim() > 1:
                 if type == 'kaiming':
@@ -340,61 +421,93 @@ class SurFModel(nn.Module):
                 elif type == 'xavier':
                     nn.init.xavier_normal_(param)
             elif 'bias' in name:
-                nn.init.constant_(param, 0.0)
+                if 'rate_head' not in name:  # preserve MoE timescale init
+                    nn.init.constant_(param, 0.0)
 
-            ###############################################################
-            
-        #     intensity, slopes = self.compute_intensity_with_slope(history_encoding, time_deltas_tensor) # add time deltas
-            
-        #     lambda_vals = intensity[:, -1, 0]
-        #     alpha_vals = slopes[:, -1, 0]
+    # ─────────────────────────────────────────────────────────────
+    # Forecasting (CHANGED: Newton's method replaces quadratic)
+    # ─────────────────────────────────────────────────────────────
 
-        #     lambda_vals = torch.clamp(lambda_vals, min=1e-8, max=100.0)
-
-        #     u = torch.rand(batch_size).to(device)
-        #     z = -torch.log(u).to(device)
-        #     # u = np.random.uniform(0, 1, batch_size)
-        #     # z = -np.log(u)
-
-        #     alpha_vals_mask = (alpha_vals < 1e-6).bool()
-        #     alpha_vals = torch.where(alpha_vals_mask, torch.tensor(1e-6, device=device), alpha_vals)
-
-        #     discriminant = lambda_vals ** 2 + 2 * alpha_vals * z
-
-        #     discriminant_mask = (discriminant < 0).bool()
-        #     discriminant = torch.where(discriminant_mask, torch.tensor(0.0, device=device), discriminant)
-
-        #     inter_times = (-lambda_vals + torch.sqrt(discriminant)) / alpha_vals
-        #     inter_times = torch.where(inter_times < 0 | discriminant_mask | alpha_vals_mask, z / lambda_vals, inter_times)
-
-        #     inter_times = torch.clamp(inter_times, 1e-6, forecast_horizon)
-
-        #     next_times = history_times[:, -1] + inter_times
-            
-        #     type_logits = self.type_predictor(history_encoding[:, -1])
-        #     type_probs = F.softmax(type_logits, dim=1).cpu().numpy()
-        #     # next_type = np.random.choice(self.num_event_types, p=type_probs) + 1
-
-        #     batch_size, num_event_types = type_probs.shape
-        #     next_types = np.array([
-        #         np.random.choice(num_event_types, p=type_probs[i])
-        #         for i in range(batch_size)
-        #     ]) + 1
-            
-        #     for i in range(batch_size):
-        #         events[i].append({
-        #             'idx_event': event_idx,
-        #             'type_event': next_types[i],
-        #             'time_since_start': next_times[i].item(),
-        #             'time_since_last_event': inter_times[i].item()
-        #         })
-            
-        #     history_times = torch.cat([history_times, next_times.unsqueeze(1).to(device)], dim=1).to(history_times)
-        #     history_types = torch.cat([history_types, torch.tensor(next_types, dtype=torch.long).unsqueeze(1).to(device)], dim=1).to(history_types)
-        #     time_deltas = torch.cat([time_deltas, inter_times.unsqueeze(1).to(device)], dim=1).to(time_deltas)
-        #     event_idx += 1
-        #     print(f"Forecasted event {event_idx} / {forecast_horizon}")
+    @torch.no_grad()
+    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int, verbose: bool = False) -> List[EventSequence]:
+        """
+        Autoregressive forecasting via inverse transform sampling for MoE intensity.
         
-        # event_sequences = [EventSequence(evts) for evts in events]
+        Solves: Σ_j (w_j/γ_j)(1 - exp(-γ_j·Δt)) = -log(U)
         
-        # return event_sequences
+        The LHS is monotonically increasing in Δt, so Newton's method converges
+        reliably in 5-8 iterations. F'(Δt) = λ(Δt) = Σ_j w_j·exp(-γ_j·Δt).
+        """
+        self.eval()
+        device = next(self.parameters()).device
+
+        history_times = torch.tensor(
+            [list(cs.times) for cs in context_seqs], dtype=torch.float32, device=device)
+        history_types = torch.tensor(
+            [list(cs.types) for cs in context_seqs], dtype=torch.long, device=device)
+        time_deltas = torch.tensor(
+            [list(cs.inter_times) for cs in context_seqs], dtype=torch.float32, device=device)
+        
+        batch_size = history_times.shape[0]
+        events = [[] for _ in range(batch_size)]
+        event_idx = 1
+        
+        for step in range(forecast_horizon):
+            seq_len = history_times.shape[1]
+            causal_mask = torch.triu(
+                torch.ones((seq_len, seq_len), device=device), diagonal=1).bool()
+            
+            type_outputs, weights, rates = self.forward(
+                abs_time_seq=history_times.unsqueeze(-1),
+                inter_time_seq=time_deltas.unsqueeze(-1),
+                type_seq=history_types,
+                causal_mask=causal_mask,
+                src_key_padding_mask=None)
+
+            # ── Type prediction ──
+            all_type_embeddings = self.type_embedding.weight
+            type_logits = torch.matmul(
+                type_outputs[:, -1:, :], all_type_embeddings.T)
+            next_types = type_logits.argmax(dim=-1)  # (batch, 1)
+
+            # ── Sample inter-arrival time via Newton's method ──
+            w = weights[:, -1, :]  # (batch, J)
+            g = rates[:, -1, :]    # (batch, J)
+            
+            u = torch.rand(batch_size, 1, device=device).clamp(min=1e-8)
+            z = -torch.log(u).squeeze(-1)  # (batch,)
+            
+            # Initial guess: Δt ≈ z / λ(0) where λ(0) = Σ_j w_j
+            lambda_0 = w.sum(dim=-1)
+            dt = z / lambda_0.clamp(min=self.epsilon)
+            
+            # Newton iterations: Δt ← Δt - (F(Δt) - z) / F'(Δt)
+            # F(Δt) = Σ_j (w_j/γ_j)(1 - exp(-γ_j·Δt))   (monotone increasing)
+            # F'(Δt) = Σ_j w_j·exp(-γ_j·Δt) = λ(Δt)      (always positive)
+            for _ in range(8):
+                dt = dt.clamp(min=self.epsilon)
+                exp_term = torch.exp(-g * dt.unsqueeze(-1))        # (batch, J)
+                F_val = ((w / g) * (1.0 - exp_term)).sum(dim=-1)   # (batch,)
+                F_prime = (w * exp_term).sum(dim=-1)                # (batch,)
+                dt = dt - (F_val - z) / F_prime.clamp(min=self.epsilon)
+                dt = dt.clamp(min=self.epsilon)
+            
+            inter_times = dt.unsqueeze(-1)  # (batch, 1)
+            next_times = history_times[:, -1:] + inter_times
+
+            for b in range(batch_size):
+                events[b].append({
+                    'idx_event': event_idx,
+                    'type_event': next_types[b, 0].item(),
+                    'time_since_start': next_times[b, 0].item(),
+                    'time_since_last_event': inter_times[b, 0].item()
+                })
+
+            history_times = torch.cat([history_times, next_times], dim=1)
+            history_types = torch.cat([history_types, next_types], dim=1)
+            time_deltas = torch.cat([time_deltas, inter_times], dim=1)
+            event_idx += 1
+            if verbose:
+                print(f"Forecasted event {event_idx-1} / {forecast_horizon}")
+        
+        return [EventSequence(evts) for evts in events]

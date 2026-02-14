@@ -17,7 +17,8 @@ dropout: 0.1
 
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
-lambda_func_form: linear  # options: exp, linear
+lambda_func_form: moe    # options: exp, linear, moe (mixture of exponentials)
+num_mix_components: 6    # number of components for MoE lambda (used when lambda_func_form: moe)
 
 pretrain_epochs: 75
 pretrain_lr: 0.001

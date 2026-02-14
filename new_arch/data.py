@@ -347,10 +347,21 @@ class MultiDomainTPPDataLoader:
             return False
         
     def load_domain_synthetic(self, domain_cfg: DictConfig):
+        # Support pattern_type from synthetic_patterns.py (hawkes_cascade, periodic_seasons, etc.)
+        pattern_type = getattr(domain_cfg, 'pattern_type', None)
+        if pattern_type is not None:
+            try:
+                from synthetic_patterns import generate_synthetic_sequences, PATTERN_GENERATORS
+            except ImportError:
+                pass
+            else:
+                if pattern_type in PATTERN_GENERATORS:
+                    return self._load_domain_synthetic_patterns(domain_cfg, pattern_type)
+
         if domain_cfg.domain_name not in self.synthetic_data_domains:
             print(f"Synthetic domain {domain_cfg.domain_name} not recognized.")
             return False
-        
+
         intensity_class = self.synthetic_data_domains[domain_cfg.domain_name]
         generator = MultiTypeSequenceGenerator(domain_cfg, intensity_class)
         sequences = []
@@ -358,7 +369,7 @@ class MultiDomainTPPDataLoader:
             if i % 100 == 0:
                 print(f"  {i}/{domain_cfg.num_sequences}")
             seq = generator.generate_sequence()
-            
+
             # Ensure all types present and minimum length
             types_present = set(seq.types)
             if len(types_present) == domain_cfg.num_event_types and seq.length >= 5:
@@ -376,7 +387,7 @@ class MultiDomainTPPDataLoader:
             'generator': generator
         }
 
-        self.max_seq_length = max(self.max_seq_length, 
+        self.max_seq_length = max(self.max_seq_length,
                             max((s.length for s in self.domain_data[domain_cfg.domain_name]['train']), default=0),
                             max((s.length for s in self.domain_data[domain_cfg.domain_name]['dev']), default=0),
                             max((s.length for s in self.domain_data[domain_cfg.domain_name]['test']), default=0))
@@ -387,6 +398,67 @@ class MultiDomainTPPDataLoader:
         self.num_event_types_per_domain[domain_cfg.domain_name] = domain_cfg.num_event_types
         self.max_event_types += domain_cfg.num_event_types
 
+        return True
+
+    def _load_domain_synthetic_patterns(self, domain_cfg: DictConfig, pattern_type: str):
+        """Load synthetic data using synthetic_patterns.PATTERN_GENERATORS (returns list of (times, types))."""
+        from synthetic_patterns import generate_synthetic_sequences
+
+        num_sequences = getattr(domain_cfg, 'num_sequences', 200)
+        num_event_types = getattr(domain_cfg, 'num_event_types', 3)
+        duration = getattr(domain_cfg, 'duration', 12.0)
+
+        raw_list = generate_synthetic_sequences(
+            pattern_type,
+            num_sequences=num_sequences,
+            num_event_types=num_event_types,
+            duration=duration,
+        )
+        domain_name = getattr(domain_cfg, 'domain_name', pattern_type)
+
+        sequences = []
+        for times, types in raw_list:
+            if len(times) < 5:
+                continue
+            events = []
+            last_t = 0.0
+            for idx, (t, k) in enumerate(zip(times, types)):
+                events.append({
+                    'idx_event': idx,
+                    'type_event': int(k),
+                    'time_since_start': float(t),
+                    'time_since_last_event': t - last_t,
+                })
+                last_t = t
+            seq = EventSequence(events, observation_window=duration, domain=domain_name)
+            sequences.append(seq)
+
+        n = len(sequences)
+        if n == 0:
+            print(f"No valid sequences for {domain_name} ({pattern_type}).")
+            return False
+        n_train = int(0.7 * n)
+        n_val = int(0.15 * n)
+
+        self.domain_data[domain_name] = {
+            'config': domain_cfg,
+            'train': sequences[:n_train],
+            'dev': sequences[n_train:n_train + n_val],
+            'test': sequences[n_train + n_val:],
+        }
+        print(f"  {domain_name}: Train={len(sequences[:n_train])}, Dev={len(sequences[n_train:n_train + n_val])}, "
+              f"Test={len(sequences[n_train + n_val:])}, Types={num_event_types}")
+        self.max_seq_length = max(
+            self.max_seq_length,
+            max((s.length for s in self.domain_data[domain_name]['train']), default=0),
+            max((s.length for s in self.domain_data[domain_name]['dev']), default=0),
+            max((s.length for s in self.domain_data[domain_name]['test']), default=0),
+        )
+        domain_id = len(self.domains)
+        self.domains[domain_name] = domain_id
+        self.starting_type_index_per_domain[domain_name] = self.max_event_types + 1
+        self.num_event_types_per_domain[domain_name] = num_event_types
+        self.max_event_types += num_event_types
         return True
 
     

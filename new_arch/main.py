@@ -36,7 +36,7 @@ def run_enhanced_experiment(config: DictConfig):
                 'w') as f:
             json.dump(saved_config, f, indent=2)
     
-    # Initialize enhanced model
+    # Initialize enhanced model (lambda as MoE when lambda_func_form: moe)
     model = SurFModel(
         num_types=loader.max_event_types + 1, # +1 for EOS token
         time_embedding_dim=config['time_embedding_dim'],
@@ -46,7 +46,8 @@ def run_enhanced_experiment(config: DictConfig):
         transformer_layers=config['transformer_layers'],
         transformer_heads=config['transformer_heads'],
         dropout=config['dropout'],
-        epsilon=config.get('epsilon', 1e-4)
+        epsilon=config.get('epsilon', 1e-4),
+        num_mix_components=config.get('num_mix_components', 6),
     )
     
     print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -96,7 +97,8 @@ def run_enhanced_experiment(config: DictConfig):
                 transformer_layers=config['transformer_layers'],
                 transformer_heads=config['transformer_heads'],
                 dropout=config['dropout'],
-                epsilon=config.get('epsilon', 1e-4)
+                epsilon=config.get('epsilon', 1e-4),
+                num_mix_components=config.get('num_mix_components', 6),
             )
             if os.path.exists(pretrain_path):
                 base_model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))
