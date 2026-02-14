@@ -230,6 +230,75 @@ class SurFTrainer():
         return loss
 
     # ─────────────────────────────────────────────────────────────
+    # MoE long-horizon loss
+    # ─────────────────────────────────────────────────────────────
+
+    def _compute_moe_long_horizon_loss(self, weights: torch.Tensor, rates: torch.Tensor,
+                                        inter_event_times: torch.Tensor, lengths: torch.Tensor,
+                                        horizon_weights: list) -> torch.Tensor:
+        """Multi-horizon MLE loss for MoE intensity.
+
+        For horizon h in {2,3,4,5}, at each position j, computes the
+        Poisson-process NLL of observing h events at their cumulative
+        inter-arrival times under the intensity function at position j:
+
+            NLL_h = integral_0^{sum_tau} lambda_j(s) ds
+                  - sum_{k=1}^{h} log lambda_j(tau_cum_k)
+
+        This encourages the intensity to produce reasonable density at
+        longer timescales, preventing degenerate peaking near tau=0.
+        """
+        device = inter_event_times.device
+        eps = self.epsilon
+
+        tau = inter_event_times[:, 1:].clamp(min=eps)   # (batch, L)
+        batch_size, L = tau.shape
+
+        total_loss = torch.tensor(0.0, device=device)
+
+        for h_idx, h in enumerate([2, 3, 4, 5]):
+            if h_idx >= len(horizon_weights):
+                break
+            w_h = horizon_weights[h_idx]
+            if w_h <= 0 or L < h:
+                continue
+
+            n_pos = L - h + 1
+            if n_pos <= 0:
+                continue
+
+            # Windows of h consecutive taus and their cumulative sums
+            tau_windows = tau.unfold(1, h, 1)              # (batch, n_pos, h)
+            cum_tau = torch.cumsum(tau_windows, dim=2)      # (batch, n_pos, h)
+
+            # MoE params for the first n_pos positions
+            pred_w = weights[:, :n_pos, :]                  # (batch, n_pos, J)
+            pred_g = rates[:, :n_pos, :]                    # (batch, n_pos, J)
+
+            # Integral over the full horizon: integral_0^{cum_tau_h} lambda(s) ds
+            integral = moe_integral(pred_w, pred_g, cum_tau[:, :, -1])  # (batch, n_pos)
+
+            # Sum of log-intensities at each event in the horizon (vectorized)
+            cum_tau_exp = cum_tau.unsqueeze(-1)              # (batch, n_pos, h, 1)
+            w_exp = pred_w.unsqueeze(2)                      # (batch, n_pos, 1, J)
+            g_exp = pred_g.unsqueeze(2)                      # (batch, n_pos, 1, J)
+            intensity_at_events = (w_exp * torch.exp(-g_exp * cum_tau_exp)).sum(dim=-1)  # (batch, n_pos, h)
+            log_intensity_sum = torch.log(intensity_at_events.clamp(min=1e-8)).sum(dim=-1)  # (batch, n_pos)
+
+            # NLL per position
+            nll = integral - log_intensity_sum               # (batch, n_pos)
+
+            # Mask: position j is valid if j + h < lengths (h events ahead exist)
+            mask = (torch.arange(n_pos, device=device)[None, :] < (lengths - h).clamp(min=0)[:, None]).float()
+
+            nll_masked = nll * mask
+            num_valid = mask.sum().clamp(min=1.0)
+
+            total_loss = total_loss + w_h * (nll_masked.sum() / num_valid)
+
+        return total_loss
+
+    # ─────────────────────────────────────────────────────────────
     # Legacy loss functions (unchanged — for linear/exp forms)
     # ─────────────────────────────────────────────────────────────
 
@@ -676,11 +745,21 @@ class SurFTrainer():
         variance_for_total = variance_loss if torch.isfinite(variance_loss).item() else torch.tensor(0.0, device=variance_loss.device)
         combined_loss = time_loss + forecast_weight * forecast_loss_display + type_weight * type_loss + variance_weight * variance_for_total
 
+        # ── Long-horizon loss (MoE only) ──
+        long_horizon_loss = torch.tensor(0.0, device=self.device)
+        if self.perform_long_horizon_loss and lambda_form == 'moe':
+            horizon_weights = self.long_horizon_scheduler.get_loss_weights()
+            long_horizon_loss = self._compute_moe_long_horizon_loss(
+                out_a, out_b, inter_event_times, lengths, horizon_weights)
+            if torch.isfinite(long_horizon_loss):
+                combined_loss = combined_loss + long_horizon_loss
+
         result.update({
             'time_loss': time_loss,
             'type_loss': type_loss,
             'forecast_loss': forecast_loss_display,
             'variance_loss': variance_loss,
+            'long_horizon_loss': long_horizon_loss.detach(),
             'combined_loss': combined_loss,
             'type_accuracy': type_accuracy,
         })
@@ -827,6 +906,8 @@ class SurFTrainer():
             dev_total_loss = dev_metrics['loss']
             
             self.scheduler.step()
+            if self.long_horizon_scheduler is not None:
+                self.long_horizon_scheduler.step()
             epoch_time = time.time() - epoch_start
             
             self.training_history['pretrain']['epochs'].append(epoch)
@@ -1017,6 +1098,8 @@ class SurFTrainer():
             
             train_loss, time_loss, type_loss, forecast_loss, variance_loss = self.finetune_epoch(domain_name, batch_size)
             self.scheduler.step()
+            if self.long_horizon_scheduler is not None:
+                self.long_horizon_scheduler.step()
             
             dev_metrics = self.evaluate([domain_name], 'dev', batch_size)
             epoch_time = time.time() - epoch_start

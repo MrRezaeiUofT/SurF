@@ -41,9 +41,9 @@ batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_s
 pretrain_batch_size: 256
 finetune_batch_size: 128
 weight_decay: 0.00002
-type_loss_weight: 0
-forecast_loss_weight: 0
-variance_loss_weight: 0
+type_loss_weight: 1
+forecast_loss_weight: 1
+variance_loss_weight: .1
 mask_prob: 0.0
 device: cuda
 random_seed: 42
