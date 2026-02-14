@@ -118,7 +118,7 @@ def run_enhanced_experiment(config: DictConfig):
     
     # Pre-train
     if config.get('pretrain', True):
-        trainer.pretrain(config['pretrain_epochs'], config['batch_size'], config['pretrain_lr'], config['pretrain_patience'],
+        trainer.pretrain(config['pretrain_epochs'], config.get('pretrain_batch_size', config['batch_size']), config['pretrain_lr'], config['pretrain_patience'],
                          config['pretrain_early_stopping_min_epochs'], perform_early_stopping=config.get('pretrain_perform_early_stopping', False),
                         min_lr=config['pretrain_min_lr'])
         # Save pretrain loss component plots
@@ -139,7 +139,7 @@ def run_enhanced_experiment(config: DictConfig):
         print("="*80)
         
         for domain_name in loaded_domains:
-            baseline = trainer.evaluate([domain_name], 'test', config['batch_size'])
+            baseline = trainer.evaluate([domain_name], 'test', config.get('pretrain_batch_size', config['batch_size']))
             pretrain_baseline_results[domain_name] = baseline
             print(f"{domain_name:>15}: RMSE={baseline['time_rmse']:.6f}, MAE={baseline['time_mae']:.6f}, "
                   f"SurF Loss={baseline['surf_loss']:.6f}, Acc={baseline['type_accuracy']:.4f}")
@@ -172,7 +172,7 @@ def run_enhanced_experiment(config: DictConfig):
             finetune_trainer.finetune_on_domain(
                 domain_name,
                 config['finetune_epochs'],
-                config['batch_size'],
+                config.get('finetune_batch_size', config['batch_size']),
                 config['finetune_lr'],
                 config['finetune_patience'],
                 config['finetune_early_stopping_min_epochs'],
@@ -191,7 +191,7 @@ def run_enhanced_experiment(config: DictConfig):
             if os.path.exists(finetuned_path):
                 base_model.load_state_dict(torch.load(finetuned_path, map_location=config['device']))
             
-            test_metrics = finetune_trainer.evaluate([domain_name], 'test', config['batch_size'])
+            test_metrics = finetune_trainer.evaluate([domain_name], 'test', config.get('finetune_batch_size', config['batch_size']))
             
             # Calculate improvement
             if domain_name in pretrain_baseline_results:
@@ -213,7 +213,7 @@ def run_enhanced_experiment(config: DictConfig):
     else:
         print("\n✓ Fine-tuning skipped as per configuration.")
         for domain_name in loaded_domains:
-            test_metrics = trainer.evaluate([domain_name], 'test', config['batch_size'])
+            test_metrics = trainer.evaluate([domain_name], 'test', config.get('pretrain_batch_size', config['batch_size']))
             all_results[domain_name] = {
                 'baseline_metrics': pretrain_baseline_results.get(domain_name, {}),
                 'finetune_history': [],

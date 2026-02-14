@@ -37,7 +37,9 @@ finetune_patience: 10
 finetune_early_stopping_min_epochs: 10
 finetune_perform_early_stopping: true
 
-batch_size: 256
+batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
+pretrain_batch_size: 256
+finetune_batch_size: 128
 weight_decay: 0.00002
 type_loss_weight: 0
 forecast_loss_weight: 0
