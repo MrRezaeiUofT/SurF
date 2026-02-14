@@ -8,6 +8,67 @@ import json
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+
+def _plot_loss_components(results_dir: str, hist: dict, stage: str, domain_name: str = None):
+    """Save loss component plots (train vs dev) to results_dir. stage in ('pretrain', 'finetune')."""
+    if not hist.get('epochs'):
+        return
+    epochs = hist['epochs']
+    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    axes = axes.flatten()
+    if stage == 'pretrain':
+        components = [
+            ('time_loss', 'Time Loss (train)', 'dev_time_loss', 'Time Loss (dev)'),
+            ('type_loss', 'Type Loss (train)', 'dev_type_loss', 'Type Loss (dev)'),
+            ('forecast_loss', 'Forecast Loss (train)', 'dev_forecast_loss', 'Forecast Loss (dev)'),
+            ('variance_loss', 'Variance Loss (train)', 'dev_variance_loss', 'Variance Loss (dev)'),
+            ('total_loss', 'Total Loss (train)', 'dev_total_loss', 'Total Loss (dev)'),
+        ]
+        for idx, (train_key, train_label, dev_key, dev_label) in enumerate(components):
+            ax = axes[idx]
+            ax.plot(epochs, hist[train_key], 'b-', label=train_label, alpha=0.8)
+            ax.plot(epochs, hist[dev_key], 'r--', label=dev_label, alpha=0.8)
+            ax.set_xlabel('Epoch')
+            ax.set_ylabel('Loss')
+            ax.set_title(train_label.split(' (')[0])
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+    else:
+        # finetune: train components only; dev has only dev_loss
+        components = [
+            ('time_loss', 'Time Loss'),
+            ('type_loss', 'Type Loss'),
+            ('forecast_loss', 'Forecast Loss'),
+            ('variance_loss', 'Variance Loss'),
+            ('train_loss', 'Total Train Loss'),
+        ]
+        for idx, (key, label) in enumerate(components):
+            ax = axes[idx]
+            ax.plot(epochs, hist[key], 'b-', label=label, alpha=0.8)
+            if key == 'train_loss' and hist.get('dev_loss'):
+                ax.plot(epochs, hist['dev_loss'], 'r--', label='Dev loss', alpha=0.8)
+            ax.set_xlabel('Epoch')
+            ax.set_ylabel('Loss')
+            ax.set_title(label)
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+    axes[5].axis('off')
+    title = f'{stage.capitalize()} Loss Components'
+    if domain_name:
+        title += f' — {domain_name}'
+    plt.suptitle(title, fontsize=14)
+    plt.tight_layout()
+    fname = f'{stage}_loss_components.png'
+    if domain_name:
+        fname = f'{stage}_loss_components_{domain_name}.png'
+    path = os.path.join(results_dir, fname)
+    plt.savefig(path, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"  Saved: {path}")
 
 
 def run_enhanced_experiment(config: DictConfig):
@@ -60,6 +121,9 @@ def run_enhanced_experiment(config: DictConfig):
         trainer.pretrain(config['pretrain_epochs'], config['batch_size'], config['pretrain_lr'], config['pretrain_patience'],
                          config['pretrain_early_stopping_min_epochs'], perform_early_stopping=config.get('pretrain_perform_early_stopping', False),
                         min_lr=config['pretrain_min_lr'])
+        # Save pretrain loss component plots
+        print("\nSaving pretrain loss component plots...")
+        _plot_loss_components(config['results_dir'], trainer.training_history['pretrain'], 'pretrain')
     
     # Evaluate baseline
 
@@ -118,6 +182,9 @@ def run_enhanced_experiment(config: DictConfig):
                 config['finetune_warmup_total_iters'],
                 config['finetune_min_lr']
             )
+            # Save finetune loss component plots for this domain
+            print(f"\nSaving finetune loss component plots for {domain_name}...")
+            _plot_loss_components(config['results_dir'], finetune_trainer.training_history['finetune'][domain_name], 'finetune', domain_name)
             
             # Load best and test
             finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
