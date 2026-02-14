@@ -86,6 +86,8 @@ def run_enhanced_experiment(config: DictConfig):
     if config.get('finetune', False):
     
         for domain_name in loaded_domains:
+            if domain_name not in config.get("finetune_domains", loaded_domains):
+                continue
 
             base_model = SurFModel(
                 num_types=loader.max_event_types + 1, # +1 for EOS token
@@ -108,6 +110,7 @@ def run_enhanced_experiment(config: DictConfig):
                 config['finetune_epochs'],
                 config['batch_size'],
                 config['finetune_lr'],
+                config['finetune_backbone_lr_factor'],
                 config['finetune_patience'],
                 config['finetune_early_stopping_min_epochs'],
                 config['finetune_perform_early_stopping'],

@@ -15,23 +15,23 @@ from torch.optim.lr_scheduler import SequentialLR, LambdaLR, CosineAnnealingLR
 from data import MultiDomainTPPDataLoader
 from tqdm import tqdm
 from typing import Tuple, List, Dict, Any, Optional
-from long_horizon_scheduler import LongHorizonScheduler
+# from long_horizon_scheduler import LongHorizonScheduler
 
 class SurFTrainer():
     def __init__(self, model: SurFModel, loader: MultiDomainTPPDataLoader, device: str, config: dict,
-                 setup_logging: bool = True, weight_init: str = 'kaiming'):
+                 setup_logging: bool = True, weight_init: str = 'kaiming', do_weight_init=False):
         self.model = model.to(device)
         self.loader = loader
         self.config = config
         self.device = device
         self.epsilon = config.get('epsilon', 1e-4)
 
-        if self.config['long_horizon']['perform_long_horizon_loss']:
-            self.perform_long_horizon_loss = True
-            self.long_horizon_scheduler = LongHorizonScheduler(split=self.config['long_horizon']['split'], restart_window=self.config['long_horizon']['restart_window'])
-        else:
-            self.perform_long_horizon_loss = False
-            self.long_horizon_scheduler = None
+        # if self.config['long_horizon']['perform_long_horizon_loss']:
+        #     self.perform_long_horizon_loss = True
+        #     self.long_horizon_scheduler = LongHorizonScheduler(split=self.config['long_horizon']['split'], restart_window=self.config['long_horizon']['restart_window'])
+        # else:
+        #     self.perform_long_horizon_loss = False
+        #     self.long_horizon_scheduler = None
 
         self.results_dir = config['results_dir']
         os.makedirs(self.results_dir, exist_ok=True)
@@ -59,7 +59,8 @@ class SurFTrainer():
         if setup_logging:
             self.setup_logging()
 
-        self.model.init_weights(type=weight_init)
+        if do_weight_init:
+            self.model.init_weights(type=weight_init)
         
     def setup_logging(self):
         import logging
@@ -967,7 +968,7 @@ class SurFTrainer():
 
 
     def finetune_on_domain(self, domain_name: str, num_epochs: int, batch_size: int,
-                          learning_rate: float, patience: int = 10,
+                          finetune_lr: float, backbone_lr_factor: float, patience: int = 10,
                            early_stopping_min_epochs: int = 10, perform_early_stopping: bool = False,
                            warmup_start_factor: float = 0.1, warmup_end_factor: float = 1.0, 
                            warmup_total_iters: int = 5, min_lr: float = 1e-6):
@@ -988,8 +989,32 @@ class SurFTrainer():
         self.logger.info(f"✓ Training all parameters: {trainable:,}")
         
         # Optimizer
-        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = optim.Adam(trainable_params, lr=learning_rate)
+
+            # Use different learning rates for different parameter groups
+        backbone_params = []
+        head_params = []
+    
+        for name, param in self.model.named_parameters():
+            if 'pred_net' in name or 'type_predictor' in name or 'intensity' in name:
+                head_params.append(param)
+            else:
+                backbone_params.append(param)
+        
+        # finetune_lr = self.config.get('finetune_lr', 1e-4)
+        # backbone_lr_factor = self.config.get('backbone_lr_factor', 0.1)  # 10x smaller for backbone
+        
+        self.optimizer = torch.optim.Adam([
+            {'params': backbone_params, 'lr': finetune_lr * backbone_lr_factor},
+            {'params': head_params, 'lr': finetune_lr}
+        ])
+        
+        # self.model.unfreeze_all()
+        # trainable = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        # self.logger.info(f"✓ Training all parameters: {trainable:,}")
+        
+        # # Optimizer
+        # trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        # self.optimizer = optim.Adam(trainable_params, lr=learning_rate)
         
         warmup_scheduler = LambdaLR(self.optimizer, 
                                     lr_lambda = lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor)
@@ -1018,6 +1043,10 @@ class SurFTrainer():
             'forecast_loss': [],
             'variance_loss': [],
             'dev_loss': [],
+            'dev_time_loss': [],
+            'dev_type_loss': [],
+            'dev_forecast_loss': [],
+            'dev_variance_loss': [],
             'dev_accuracy': [],
             'dev_time_rmse': [],
             'learning_rate': [],
@@ -1046,11 +1075,18 @@ class SurFTrainer():
             hist['forecast_loss'].append(forecast_loss)
             hist['variance_loss'].append(variance_loss)
             hist['dev_loss'].append(dev_metrics['loss'])
+            hist['dev_time_loss'].append(dev_metrics['surf_loss'])
+            hist['dev_type_loss'].append(dev_metrics['type_loss'])
+            hist['dev_forecast_loss'].append(dev_metrics['time_rmse']**2)
+            hist['dev_variance_loss'].append(dev_metrics['variance_loss'])
+            # hist['dev_time_loss'].append(dev_metrics['surf_loss'])
+            # hist['dev_type_loss'].append(dev_metrics['type_loss'])
+            # hist['dev_forecast_loss'].append(dev_metrics['dev_forecast_loss'])
             hist['dev_accuracy'].append(dev_metrics['type_accuracy'])
             hist['dev_time_rmse'].append(dev_metrics['time_rmse'])
             hist['learning_rate'].append(self.optimizer.param_groups[0]['lr'])
             hist['time_per_epoch'].append(epoch_time)
-            
+           
             # Log
             self.log_metrics('finetune', domain_name, epoch, -1, {
                 'train_loss': train_loss,
@@ -1082,6 +1118,9 @@ class SurFTrainer():
                 break
         
         self.logger.info(f"\nFine-tuning completed. Best dev loss: {best_dev_loss:.6f}")
+
+        with open(os.path.join(self.config['results_dir'], f"finetune_logs_{domain_name}.json"), "w") as f:
+            json.dump(self.training_history['finetune'][domain_name], f, indent=2, default=str)
         
         return self.training_history['finetune'][domain_name]
 
@@ -1098,6 +1137,8 @@ class SurFTrainer():
                    f"{metrics.get('dev_accuracy', 'N/A')},"
                    f"{metrics.get('time_rmse', 'N/A')},"
                    f"{metrics.get('type_accuracy', 'N/A')},"
+                   f"{metrics.get('dev_variance_loss', 'N/A')},"
+                   f"{metrics.get('dev_forecast_loss', 'N/A')},"
                    f"{metrics.get('learning_rate', 'N/A')}\n")
 
     def evaluate(self, domains: List[str], split: str = 'test', batch_size: int = 32):
@@ -1358,4 +1399,3 @@ class SurFTrainer():
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
         return torch.cuda.max_memory_allocated(self.device)
-        

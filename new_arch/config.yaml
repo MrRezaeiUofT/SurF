@@ -1,5 +1,5 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/trig_temporal_encoding/mle_type_and_forecast
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/dev_tuned_results/mle_type_and_forecast
 domains:
   - taxi
   - stackoverflow
@@ -7,12 +7,12 @@ domains:
   - earthquake
   - amazon
 
-time_embedding_dim: 16
-type_embedding_dim: 16
-pred_net_hidden_dim: 32
-transformer_ff_dim: 128
-transformer_layers: 2
-transformer_heads: 4
+time_embedding_dim: 32
+type_embedding_dim: 32
+pred_net_hidden_dim: 64
+transformer_ff_dim: 256
+transformer_layers: 4
+transformer_heads: 8
 dropout: 0.1
 
 freeze_foundation: false
@@ -26,9 +26,9 @@ pretrain_patience: 10
 pretrain_early_stopping_min_epochs: 30
 pretrain_perform_early_stopping: true
 
-finetune_epochs: 100
-finetune_lr: 0.001
-backbone_lr_factor: 0.0 # multiplier for the learning rate of the backbone during finetuning
+finetune_epochs: 150
+finetune_lr: 0.00018916638007746174
+finetune_backbone_lr_factor: 0.9 # multiplier for the learning rate of the backbone during finetuning
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0
 finetune_warmup_total_iters: 5
@@ -40,13 +40,20 @@ finetune_perform_early_stopping: true
 batch_size: 256
 weight_decay: 0.00002
 type_loss_weight: 1
-forecast_loss_weight: 1
+forecast_loss_weight: 1.3032111781335207
 variance_loss_weight: 0
 mask_prob: 0.0
 device: cuda
 random_seed: 42
 pretrain: false
 finetune: true
+
+finetune_domains:
+  - taxi
+  # - stackoverflow
+  # - retweet
+  # - earthquake
+  # - amazon
 
 # long_horizon:
 #   perform_long_horizon_loss: true

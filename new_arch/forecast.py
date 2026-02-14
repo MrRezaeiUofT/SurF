@@ -9,6 +9,7 @@ import os
 import traceback
 from copy import deepcopy
 
+
 def evaluate_forecasting_separately(context_seqs: List[EventSequence],
                         gt_seqs: List[EventSequence], 
                          forecasted_seqs: List[EventSequence],
@@ -16,39 +17,58 @@ def evaluate_forecasting_separately(context_seqs: List[EventSequence],
                          save_dir: str = 'results_forecasting',
                          filename: str = 'surf_forecasting_evaluation_separate.json'
                         ) -> Dict:
-    # use torch cumsum for efficiency
-
+    
     total_mae_time_per_horizon = [0.0 for _ in range(max_horizon)]
     total_mse_time_per_horizon = [0.0 for _ in range(max_horizon)]
     total_type_accuracy_per_horizon = [0.0 for _ in range(max_horizon)]
+    total_inter_time_mae_per_horizon = [0.0 for _ in range(max_horizon)]
+    total_inter_time_mse_per_horizon = [0.0 for _ in range(max_horizon)]
+    
+    counts_per_horizon = [0 for _ in range(max_horizon)]
     num_sequences = 0
 
     for i, seq in enumerate(context_seqs):
-        
         min_length = min(forecasted_seqs[i].length, gt_seqs[i].length, max_horizon)
         if min_length > 0:
-            time_errors = torch.cumsum(torch.abs(torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length])), dim=0)
-            mse_errors = torch.cumsum((torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length]))**2, dim=0)
-            correct_types = torch.cumsum(torch.tensor([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
-                                for j in range(min_length)], dtype=torch.float32), dim=0)
+            num_sequences += 1
+            
+            time_errors = torch.abs(torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length]))
+            mse_errors = (torch.tensor(forecasted_seqs[i].times[:min_length]) - torch.tensor(gt_seqs[i].times[:min_length]))**2
+            inter_time_errors = torch.abs(torch.tensor(forecasted_seqs[i].inter_times[:min_length]) - torch.tensor(gt_seqs[i].inter_times[:min_length]))
+            inter_time_mse_errors = (torch.tensor(forecasted_seqs[i].inter_times[:min_length]) - torch.tensor(gt_seqs[i].inter_times[:min_length]))**2
+            correct_types = torch.tensor([forecasted_seqs[i].types[j] == gt_seqs[i].types[j]
+                                for j in range(min_length)], dtype=torch.float32)
+            
+            # Cumulative sums
+            # cumsum_mae = torch.cumsum(time_errors, dim=0)
+            # cumsum_mse = torch.cumsum(mse_errors, dim=0)
+            # cumsum_inter_mae = torch.cumsum(inter_time_errors, dim=0)
+            # cumsum_inter_mse = torch.cumsum(inter_time_mse_errors, dim=0)
+            # cumsum_correct = torch.cumsum(correct_types, dim=0)
             
             for h in range(min_length):
                 total_mae_time_per_horizon[h] += time_errors[h].item()
                 total_mse_time_per_horizon[h] += mse_errors[h].item()
                 total_type_accuracy_per_horizon[h] += correct_types[h].item()
-        
-        num_sequences += 1
+                total_inter_time_mae_per_horizon[h] += inter_time_errors[h].item()
+                total_inter_time_mse_per_horizon[h] += inter_time_mse_errors[h].item()
+                counts_per_horizon[h] += 1
     
     if num_sequences == 0:
         return {}
+    
     analysis_path = os.path.join(save_dir, filename)
     with open(analysis_path, 'w') as f:
         json.dump({
-            'mae_time_per_horizon': [total_mae_time_per_horizon[h] / (num_sequences * (h + 1)) for h in range(max_horizon)],
-            'rmse_time_per_horizon': [(total_mse_time_per_horizon[h] / (num_sequences * (h + 1))) ** 0.5 for h in range(max_horizon)],
-            'type_acc_per_horizon': [total_type_accuracy_per_horizon[h] / (num_sequences * (h + 1)) for h in range(max_horizon)],
+            'mae_time_per_horizon': [total_mae_time_per_horizon[h] / (counts_per_horizon[h]) if counts_per_horizon[h] > 0 else 0.0 for h in range(max_horizon)],
+            'rmse_time_per_horizon': [(total_mse_time_per_horizon[h] / (counts_per_horizon[h])) ** 0.5 if counts_per_horizon[h] > 0 else 0.0 for h in range(max_horizon)],
+            'mae_inter_time_per_horizon': [total_inter_time_mae_per_horizon[h] / (counts_per_horizon[h]) if counts_per_horizon[h] > 0 else 0.0 for h in range(max_horizon)],
+            'rmse_inter_time_per_horizon': [(total_inter_time_mse_per_horizon[h] / (counts_per_horizon[h])) ** 0.5 if counts_per_horizon[h] > 0 else 0.0 for h in range(max_horizon)],
+            'type_acc_per_horizon': [total_type_accuracy_per_horizon[h] / (counts_per_horizon[h]) if counts_per_horizon[h] > 0 else 0.0 for h in range(max_horizon)],
+            'counts_per_horizon': counts_per_horizon,
             'n_seqs': num_sequences
         }, f, indent=4)
+    
     print(f"\nForecasting evaluation (separate horizons) saved to '{analysis_path}'")
 
 
@@ -360,7 +380,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/losses_experiment/only_mle_retweet_v2",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/dev_tuned_results/mle_type_and_forecast",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },
