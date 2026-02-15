@@ -20,7 +20,7 @@ loss_type: mle  # options: mle, matching
 lambda_func_form: moe    # options: exp, linear, moe (mixture of exponentials)
 num_mix_components: 6    # number of components for MoE lambda (used when lambda_func_form: moe)
 
-pretrain_epochs: 75
+pretrain_epochs: 100
 pretrain_lr: 0.001
 pretrain_min_lr: 1e-6 # note that this is the min_eta param for CosineAnnealingLR
 pretrain_patience: 10
@@ -28,7 +28,7 @@ pretrain_early_stopping_min_epochs: 30
 pretrain_perform_early_stopping: true
 
 finetune_epochs: 100
-finetune_lr: 0.001
+finetune_lr: 0.0001
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0
 finetune_warmup_total_iters: 5
@@ -39,7 +39,7 @@ finetune_perform_early_stopping: true
 
 batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
 pretrain_batch_size: 256
-finetune_batch_size: 128
+finetune_batch_size: 512
 weight_decay: 0.00002
 type_loss_weight: 1
 forecast_loss_weight: 1
