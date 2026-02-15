@@ -429,7 +429,8 @@ class SurFModel(nn.Module):
     # ─────────────────────────────────────────────────────────────
 
     @torch.no_grad()
-    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int, verbose: bool = False) -> List[EventSequence]:
+    def forecast_sequence(self, context_seqs: List[EventSequence], forecast_horizon: int, verbose: bool = False,
+                          max_forecast_dt: float = 1e4) -> List[EventSequence]:
         """
         Autoregressive forecasting via inverse transform sampling for MoE intensity.
         
@@ -437,6 +438,7 @@ class SurFModel(nn.Module):
         
         The LHS is monotonically increasing in Δt, so Newton's method converges
         reliably in 5-8 iterations. F'(Δt) = λ(Δt) = Σ_j w_j·exp(-γ_j·Δt).
+        Predicted inter-arrival times are clamped to [epsilon, max_forecast_dt] for stability.
         """
         self.eval()
         device = next(self.parameters()).device
@@ -485,13 +487,13 @@ class SurFModel(nn.Module):
             # F(Δt) = Σ_j (w_j/γ_j)(1 - exp(-γ_j·Δt))   (monotone increasing)
             # F'(Δt) = Σ_j w_j·exp(-γ_j·Δt) = λ(Δt)      (always positive)
             for _ in range(8):
-                dt = dt.clamp(min=self.epsilon)
+                dt = dt.clamp(min=self.epsilon, max=max_forecast_dt)
                 exp_term = torch.exp(-g * dt.unsqueeze(-1))        # (batch, J)
                 F_val = ((w / g) * (1.0 - exp_term)).sum(dim=-1)   # (batch,)
                 F_prime = (w * exp_term).sum(dim=-1)                # (batch,)
                 dt = dt - (F_val - z) / F_prime.clamp(min=self.epsilon)
-                dt = dt.clamp(min=self.epsilon)
-            
+                dt = dt.clamp(min=self.epsilon, max=max_forecast_dt)
+            dt = dt.clamp(min=self.epsilon, max=max_forecast_dt)
             inter_times = dt.unsqueeze(-1)  # (batch, 1)
             next_times = history_times[:, -1:] + inter_times
 
