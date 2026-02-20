@@ -289,7 +289,8 @@ def main(cfg):
         transformer_layers=train_cfg['transformer_layers'],
         transformer_heads=train_cfg['transformer_heads'],
         dropout=train_cfg['dropout'],
-        epsilon=train_cfg.get('epsilon', 1e-4)
+        epsilon=train_cfg.get('epsilon', 1e-4),
+        num_mix_components=train_cfg.get('num_mix_components', 6),
     ).to(device)
 
     state_dict = torch.load(os.path.join(eval_cfg['train_path'], eval_cfg['model_name']), map_location=device)
