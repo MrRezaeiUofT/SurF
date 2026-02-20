@@ -361,7 +361,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "data_dir: /project/6101781/rezapop/SurF/new_arch/moe_result_new_2",
+            "train_path": "/project/6101781/rezapop/SurF/new_arch/moe_result_new_2",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },
