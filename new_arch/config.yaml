@@ -1,6 +1,5 @@
-data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/losses_experiment/only_mle_retweet_v2
-domains:
+data_dir: /project/6101781/rezapop/SurF/new_arch/data
+results_dir: /project/6101781/rezapop/SurF/new_arch/moe_result_new_2
   - taxi
   - stackoverflow
   - retweet
@@ -18,7 +17,7 @@ dropout: 0.1
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
 lambda_func_form: moe    # options: exp, linear, moe (mixture of exponentials)
-num_mix_components: 6    # number of components for MoE lambda (used when lambda_func_form: moe)
+num_mix_components: 12    # number of components for MoE lambda (used when lambda_func_form: moe)
 
 pretrain_epochs: 100
 pretrain_lr: 0.001
@@ -27,7 +26,7 @@ pretrain_patience: 10
 pretrain_early_stopping_min_epochs: 30
 pretrain_perform_early_stopping: true
 
-finetune_epochs: 100
+finetune_epochs: 200
 finetune_lr: 0.0001
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0

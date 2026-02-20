@@ -361,7 +361,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/losses_experiment/only_mle_retweet_v2",
+            "train_path": "data_dir: /project/6101781/rezapop/SurF/new_arch/moe_result_new_2",
             'num_sequences': 100,
             "forecast_times_num_examples": 10
             },
