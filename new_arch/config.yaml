@@ -1,5 +1,6 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
 results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/dev_tuned_results/mle_type_and_forecast
+
 domains:
   - taxi
   - stackoverflow
@@ -17,7 +18,8 @@ dropout: 0.1
 
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
-lambda_func_form: linear  # options: exp, linear
+lambda_func_form: moe    # options: exp, linear, moe (mixture of exponentials)
+num_mix_components: 12    # number of components for MoE lambda (used when lambda_func_form: moe)
 
 pretrain_epochs: 100
 pretrain_lr: 0.001
@@ -29,6 +31,7 @@ pretrain_perform_early_stopping: true
 finetune_epochs: 150
 finetune_lr: 0.00018916638007746174
 finetune_backbone_lr_factor: 0.9 # multiplier for the learning rate of the backbone during finetuning
+
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0
 finetune_warmup_total_iters: 5
@@ -37,11 +40,15 @@ finetune_patience: 10
 finetune_early_stopping_min_epochs: 10
 finetune_perform_early_stopping: true
 
-batch_size: 256
+batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
+pretrain_batch_size: 256
+finetune_batch_size: 512
 weight_decay: 0.00002
 type_loss_weight: 1
+
 forecast_loss_weight: 1.3032111781335207
 variance_loss_weight: 0
+
 mask_prob: 0.0
 device: cuda
 random_seed: 42

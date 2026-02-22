@@ -35,10 +35,11 @@ config = {
     'transformer_heads': 4,
     'dropout': 0.1,
     'epsilon': 1e-4,
+    'num_mix_components': 6,       # NEW: MoE exponential components
     
     # Training
-    'pretrain_epochs': 50,
-    'finetune_epochs': 100,
+    'pretrain_epochs': 20,
+    'finetune_epochs': 50,
     'batch_size': 32,
     'pretrain_lr': 1e-3,
     'finetune_lr': 1e-4,
@@ -50,7 +51,7 @@ config = {
     
     # Loss configuration
     'loss_type': 'mle',
-    'lambda_func_form': 'linear',
+    'lambda_func_form': 'moe',
     'forecast_loss_weight': 1.0,
     'type_loss_weight': 1.0,
     'variance_loss_weight': 0.0,
@@ -63,25 +64,34 @@ config = {
         'restart_window': 10
     },
     
-    # Domains: sparse/dense spikes + one type per period
+    # Domains
     'domains': [
-        {
-            'domain_name': 'sparse_spike',
-            'pattern_type': 'sparse_spike',
-            'num_sequences': 200,
-            'num_event_types': 3,
-            'duration': 5.0
-        },
-
-        {
-            'domain_name': 'type_per_period',
-            'pattern_type': 'type_per_period',
-            'num_sequences': 200,
-            'num_event_types': 3,
-            'duration': 5.0
-        }
+        {'domain_name': 'sparse_spike',       'pattern_type': 'sparse_spike',       'num_sequences': 200, 'num_event_types': 3, 'duration': 10.0},
+        {'domain_name': 'type_per_period',   'pattern_type': 'type_per_period',   'num_sequences': 200, 'num_event_types': 5, 'duration': 10.0},
+        {'domain_name': 'regime_switching',  'pattern_type': 'regime_switching',  'num_sequences': 200, 'num_event_types': 3, 'duration': 12.0},
+        {'domain_name': 'periodic',          'pattern_type': 'periodic',          'num_sequences': 200, 'num_event_types': 3, 'duration': 10.0},
     ]
 }
+
+
+# ─────────────────────────────────────────────────────────────
+# FIX 1: Single model factory so all creation sites stay in sync
+# ─────────────────────────────────────────────────────────────
+def make_model(num_types):
+    """Create a SurFModel from the global config — single source of truth."""
+    return SurFModel(
+        num_types=num_types,
+        time_embedding_dim=config['time_embedding_dim'],
+        type_embedding_dim=config['type_embedding_dim'],
+        pred_net_hidden_dim=config['pred_net_hidden_dim'],
+        transformer_ff_dim=config['transformer_ff_dim'],
+        transformer_layers=config['transformer_layers'],
+        transformer_heads=config['transformer_heads'],
+        dropout=config['dropout'],
+        epsilon=config['epsilon'],
+        num_mix_components=config['num_mix_components'],   # NEW: passed through
+    )
+
 
 def load_checkpoint_safe(model, path, device):
     """Load state_dict; use strict=False if checkpoint has different architecture."""
@@ -89,17 +99,32 @@ def load_checkpoint_safe(model, path, device):
     try:
         model.load_state_dict(state, strict=True)
     except RuntimeError as e:
-        if "Missing key(s)" in str(e) or "Unexpected key(s)" in str(e):
-            print(f"  Warning: Checkpoint architecture differs, loading with strict=False")
-            model.load_state_dict(state, strict=False)
+        err_msg = str(e)
+        if "Missing key(s)" in err_msg or "Unexpected key(s)" in err_msg:
+            model_state = model.state_dict()
+            filtered = {k: v for k, v in state.items() if k in model_state and v.shape == model_state[k].shape}
+            if filtered:
+                model.load_state_dict(filtered, strict=False)
+                print(f"  Warning: Checkpoint architecture differs, loaded {len(filtered)} matching keys")
+            else:
+                print(f"  Warning: Checkpoint architecture differs, no matching keys; skipping load")
+        elif "size mismatch" in err_msg:
+            print(f"  Warning: Checkpoint has different architecture (size mismatch); skipping load")
         else:
             raise
+
+
+def get_num_types_from_checkpoint(path, device):
+    state = torch.load(path, map_location=device)
+    if isinstance(state, dict) and "type_embedding.weight" in state:
+        return state["type_embedding.weight"].shape[0]
+    return None
+
 
 # Set seeds
 torch.manual_seed(config['random_seed'])
 np.random.seed(config['random_seed'])
 
-# Create results directory
 os.makedirs(config['results_dir'], exist_ok=True)
 
 print("="*80)
@@ -117,18 +142,8 @@ for domain_cfg in config['domains']:
 
 print(f"\nLoaded {len(loaded_domains)} domains: {', '.join(loaded_domains)}")
 
-# Initialize model
-model = SurFModel(
-    num_types=loader.max_event_types + 1,
-    time_embedding_dim=config['time_embedding_dim'],
-    type_embedding_dim=config['type_embedding_dim'],
-    pred_net_hidden_dim=config['pred_net_hidden_dim'],
-    transformer_ff_dim=config['transformer_ff_dim'],
-    transformer_layers=config['transformer_layers'],
-    transformer_heads=config['transformer_heads'],
-    dropout=config['dropout'],
-    epsilon=config['epsilon']
-)
+# Initialize model — FIX 1: uses make_model()
+model = make_model(loader.max_event_types + 1)
 
 print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
 
@@ -191,35 +206,27 @@ pretrain_results = {}
 for domain_name in loaded_domains:
     metrics = trainer.evaluate([domain_name], 'test', config['batch_size'])
     pretrain_results[domain_name] = metrics
-    print(f"{domain_name:>10}: RMSE={metrics['time_rmse']:.4f}, MAE={metrics['time_mae']:.4f}, Acc={metrics['type_accuracy']:.4f}")
+    print(f"{domain_name:>20}: RMSE={metrics['time_rmse']:.4f}, MAE={metrics['time_mae']:.4f}, Acc={metrics['type_accuracy']:.4f}")
 
 # Finetune on each domain
 print("\n" + "="*80)
 print("FINETUNING")
 print("="*80)
 
+pretrain_num_types = get_num_types_from_checkpoint(pretrain_path, config['device'])
+finetune_num_types = pretrain_num_types if pretrain_num_types is not None else loader.max_event_types + 1
+
 finetune_results = {}
 finetune_histories = {}
 for domain_name in loaded_domains:
     print(f"\n--- Finetuning on {domain_name} ---")
     
-    # Create fresh model and load pretrained weights
-    finetune_model = SurFModel(
-        num_types=loader.max_event_types + 1,
-        time_embedding_dim=config['time_embedding_dim'],
-        type_embedding_dim=config['type_embedding_dim'],
-        pred_net_hidden_dim=config['pred_net_hidden_dim'],
-        transformer_ff_dim=config['transformer_ff_dim'],
-        transformer_layers=config['transformer_layers'],
-        transformer_heads=config['transformer_heads'],
-        dropout=config['dropout'],
-        epsilon=config['epsilon']
-    )
+    # FIX 1: uses make_model() — guaranteed same architecture as pretrain
+    finetune_model = make_model(finetune_num_types)
     load_checkpoint_safe(finetune_model, pretrain_path, config['device'])
     
     finetune_trainer = SurFTrainer(finetune_model, loader, config['device'], config)
     
-    # Finetune
     finetune_trainer.finetune_on_domain(
         domain_name,
         config['finetune_epochs'],
@@ -228,18 +235,13 @@ for domain_name in loaded_domains:
         config['finetune_patience']
     )
     
-    # Load best finetuned model
-    finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
-    load_checkpoint_safe(finetune_model, finetuned_path, config['device'])
-    
-    # Evaluate
     metrics = finetune_trainer.evaluate([domain_name], 'test', config['batch_size'])
     finetune_results[domain_name] = metrics
     
     print(f"\nResults for {domain_name}:")
     print(f"  Pretrained - RMSE: {pretrain_results[domain_name]['time_rmse']:.4f}, MAE: {pretrain_results[domain_name]['time_mae']:.4f}")
     print(f"  Finetuned  - RMSE: {metrics['time_rmse']:.4f}, MAE: {metrics['time_mae']:.4f}")
-    improvement = ((pretrain_results[domain_name]['time_rmse'] - metrics['time_rmse']) / pretrain_results[domain_name]['time_rmse']) * 100
+    improvement = ((pretrain_results[domain_name]['time_rmse'] - metrics['time_rmse']) / max(pretrain_results[domain_name]['time_rmse'], 1e-8)) * 100
     print(f"  Improvement: {improvement:.2f}%")
 
     finetune_histories[domain_name] = finetune_trainer.training_history['finetune'][domain_name]
@@ -276,10 +278,10 @@ print("GENERATING PREDICTION PLOTS")
 print("="*80)
 
 def generate_second_half(model, loader, sequence, device, domain_name, verbose=False):
-    """
-    Use only the first half of the sequence (by time) as context; generate the rest autoregressively.
-    Returns (context_times, context_types, gen_times, gen_types) all in domain-local types,
-    and full GT (true_times, true_types) for the full sequence.
+    """Use first half of sequence as context; generate rest autoregressively.
+    
+    This calls model.forecast_sequence() which already has correct Newton
+    sampling for MoE — no changes needed here.
     """
     model.eval()
     start_idx = loader.starting_type_index_per_domain.get(domain_name, 1)
@@ -296,7 +298,6 @@ def generate_second_half(model, loader, sequence, device, domain_name, verbose=F
         first_half_mask[0] = True
     context_times = times[first_half_mask][:n_first].tolist()
     context_types_local = types[first_half_mask][:n_first].tolist()
-    # Build EventSequence with global types for the model
     context_events = []
     for i in range(len(context_times)):
         t = context_times[i]
@@ -309,9 +310,8 @@ def generate_second_half(model, loader, sequence, device, domain_name, verbose=F
             'time_since_last_event': dt,
         })
     context_seq = EventSequence(context_events, observation_window=half, domain=domain_name)
-    # How many events in second half (GT)? Generate at least that many, cap for speed
     n_second_gt = int(np.sum(~first_half_mask))
-    forecast_horizon = min(max(n_second_gt, 1), 200)
+    forecast_horizon = min(max(n_second_gt, 1), 500)
     with torch.no_grad():
         forecasted = model.forecast_sequence([context_seq], forecast_horizon)
     out_seq = forecasted[0]
@@ -323,14 +323,22 @@ def generate_second_half(model, loader, sequence, device, domain_name, verbose=F
             gen_types.append(g - start_idx)
         else:
             gen_types.append(int(g) % num_domain_types)
-    true_times = sequence.times
-    true_types = sequence.types
-    return context_times, context_types_local, gen_times, gen_types, true_times, true_types
+    return context_times, context_types_local, gen_times, gen_types, sequence.times, sequence.types
 
 
+# ─────────────────────────────────────────────────────────────
+# FIX 2: predict_sequence now handles MoE (weights/rates with
+# shape (batch, seq, J)) via Newton sampling, matching the
+# logic in model.forecast_sequence().
+# ─────────────────────────────────────────────────────────────
 def predict_sequence(model, loader, sequence, device, domain_name=None):
-    """One-step-ahead predictions for a sequence. Uses domain type remapping; type logits from bmm with type_embedding."""
+    """One-step-ahead predictions for a sequence.
+    
+    Works for both MoE and legacy (linear/exp) model outputs.
+    """
     model.eval()
+    is_moe = config.get('lambda_func_form', 'linear') == 'moe'
+    eps = config.get('epsilon', 1e-4)
     domain_name = domain_name or getattr(sequence, 'domain', None)
     start_idx = loader.starting_type_index_per_domain.get(domain_name, 1) if domain_name else 1
     num_domain_types = loader.num_event_types_per_domain.get(domain_name, 3) if domain_name else 3
@@ -340,107 +348,118 @@ def predict_sequence(model, loader, sequence, device, domain_name=None):
     inter_event_times = torch.zeros(1, loader.max_seq_length + 1, device=device)
     event_types = torch.zeros(1, loader.max_seq_length + 1, dtype=torch.long, device=device)
 
-    # Fill in actual events; remap local types (0,1,2) to global (start_idx, start_idx+1, ...) so model sees same as training
     seq_len = min(len(sequence.times), loader.max_seq_length)
     event_times[0, :seq_len] = torch.tensor(sequence.times[:seq_len], device=device)
     local_types = np.array(sequence.types[:seq_len], dtype=np.int64)
     global_types = local_types + start_idx
     event_types[0, :seq_len] = torch.tensor(global_types, device=device)
     
-    # Compute inter-event times
     for i in range(1, seq_len):
         inter_event_times[0, i] = event_times[0, i] - event_times[0, i-1]
     
-    # Create masks
     causal_mask = torch.triu(torch.ones((loader.max_seq_length + 1, loader.max_seq_length + 1), device=device), diagonal=1).bool()
     eos_mask = torch.zeros(1, loader.max_seq_length + 1, dtype=torch.bool, device=device)
     eos_mask[0, seq_len:] = True
     
     with torch.no_grad():
-        type_outputs, intensity, _slopes = model(
+        type_outputs, out_a, out_b = model(
             event_times.unsqueeze(-1),
             inter_event_times.unsqueeze(-1),
             event_types,
             causal_mask,
             eos_mask
         )
-    # Model returns type embeddings; compute logits via bmm with type_embedding (same as trainer)
-    batch_size = 1
+
+    # Type logits via dot product with type_embedding
     all_type_emb = model.type_embedding.weight
     type_logits = torch.bmm(
         type_outputs,
-        all_type_emb.transpose(0, 1).unsqueeze(0).expand(batch_size, -1, -1)
+        all_type_emb.transpose(0, 1).unsqueeze(0).expand(1, -1, -1)
     )
     
-    # Extract predictions: model outputs global type indices; remap to domain-local (0..K-1) for plotting
-    intensity = intensity.squeeze(-1).clamp(min=1e-4)
+    # Type predictions: global → local
     pred_global = type_logits.argmax(dim=-1)[0, 1:seq_len].cpu().numpy()
-    pred_local = np.zeros_like(pred_global, dtype=pred_global.dtype)
-    for i, g in enumerate(pred_global):
-        if start_idx <= g < start_idx + num_domain_types:
-            pred_local[i] = g - start_idx
-        else:
-            pred_local[i] = g % num_domain_types  # wrong domain: show in local range so y-axis stays 0..K-1
-    predicted_types = pred_local
+    predicted_types = np.array([
+        (g - start_idx) if start_idx <= g < start_idx + num_domain_types else (g % num_domain_types)
+        for g in pred_global
+    ])
 
-    # Generate predicted times using intensity
+    # ── Generate predicted inter-arrival times ──
     pred_times = []
-    for i in range(seq_len - 1):
-        rate = intensity[0, i+1].item()
-        u = np.random.rand()
-        z = -np.log(u)
-        dt = z / max(rate, 1e-4)
-        pred_time = event_times[0, i].item() + dt
-        pred_times.append(pred_time)
+
+    if is_moe:
+        # out_a = weights (1, seq, J), out_b = rates (1, seq, J)
+        weights = out_a[0].cpu().numpy()   # (seq, J)
+        rates = out_b[0].cpu().numpy()     # (seq, J)
+
+        for i in range(seq_len - 1):
+            # Position i's output predicts the interval starting at t_i
+            w = weights[i]   # (J,)
+            g = rates[i]     # (J,)
+
+            u = np.random.rand()
+            z = -np.log(max(u, 1e-8))
+
+            # Newton's method: solve Σ_j (w_j/γ_j)(1 - exp(-γ_j·Δt)) = z
+            lambda_0 = w.sum()
+            dt = z / max(lambda_0, eps)
+
+            for _ in range(8):
+                dt = max(dt, eps)
+                exp_term = np.exp(-g * dt)
+                F_val = np.sum((w / g) * (1.0 - exp_term))
+                F_prime = max(np.sum(w * exp_term), eps)
+                dt = dt - (F_val - z) / F_prime
+                dt = max(dt, eps)
+
+            pred_times.append(event_times[0, i].item() + dt)
+    else:
+        # Legacy: out_a = intensity (1, seq, 1)
+        intensity = out_a.squeeze(-1).clamp(min=eps)
+        for i in range(seq_len - 1):
+            rate = intensity[0, i+1].item()
+            u = np.random.rand()
+            z = -np.log(max(u, 1e-8))
+            dt = z / max(rate, eps)
+            pred_times.append(event_times[0, i].item() + dt)
 
     return {
         'true_times': sequence.times[:seq_len],
         'true_types': sequence.types[:seq_len],
         'pred_times': pred_times,
         'pred_types': predicted_types,
-        'intensity': intensity[0, :seq_len].cpu().numpy()
     }
 
-# Colors and markers for event types (type 0 = padding; 1..K = actual types)
+
+# Colors and markers for event types
 max_types = loader.max_event_types + 1
 type_colors = plt.cm.tab10(np.linspace(0, 1, max(10, max_types + 1)))
 type_markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h', 'X', 'P']
 
 def plot_sequence_predictions(ax, true_times, true_types, pred_times, pred_types, title, domain_num_types=3, forecast_start_time=None):
-    """Simple: ground truth sequence (○) and generated sequence (×) per type. Same color = same type. Only domain types (0..K-1)."""
     true_types = np.atleast_1d(true_types)
     pred_types = np.atleast_1d(pred_types)
-    # Vertical line where forecasting begins (context ends)
     if forecast_start_time is not None:
         ax.axvline(forecast_start_time, color='gray', linestyle='--', linewidth=1.5, alpha=0.9, label='forecast start', zorder=1)
-        # Clarify: generated (×) right of line = from context (samples before line) only
         ax.text(0.98, 0.97, '× right of line: generated from\ncontext (left of line) only',
                 transform=ax.transAxes, fontsize=7, verticalalignment='top', horizontalalignment='right',
                 bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8), zorder=4)
-    # Restrict to this domain's types only (0..domain_num_types-1) — no 31 or other global indices
     valid = set(range(0, domain_num_types))
-    gt_types = sorted(set(t for t in true_types if t in valid))
-    if not gt_types:
-        gt_types = list(valid)
+    gt_types = sorted(set(t for t in true_types if t in valid)) or list(valid)
     pred_in_domain = set(t for t in pred_types if t in valid)
-    unique_types = sorted(set(gt_types) | pred_in_domain)
-    if not unique_types:
-        unique_types = list(valid)
-    y_max = domain_num_types - 1  # only show 0, 1, 2 for 3 types
+    unique_types = sorted(set(gt_types) | pred_in_domain) or list(valid)
+    y_max = domain_num_types - 1
     y_ticks = list(range(0, domain_num_types))
-    # Vertical offset so GT (○) and Generated (×) don't overlap: GT slightly below, Gen slightly above type line
     y_offset = 0.15
     for typ in unique_types:
         c = type_colors[typ % len(type_colors)]
         gt_mask = np.array(true_types) == typ
         gt_t = [t for t, m in zip(true_times, gt_mask) if m]
-        gt_y = [typ - y_offset] * len(gt_t)
         if gt_t:
-            ax.scatter(gt_t, gt_y, c=[c], s=100, alpha=0.9, marker='o', edgecolors='black', linewidths=0.8, zorder=3)
+            ax.scatter(gt_t, [typ - y_offset] * len(gt_t), c=[c], s=100, alpha=0.9, marker='o', edgecolors='black', linewidths=0.8, zorder=3)
         pred_t = [pred_times[i] for i in range(len(pred_times)) if i < len(pred_types) and pred_types[i] == typ]
-        pred_y = [typ + y_offset] * len(pred_t)
         if pred_t:
-            ax.scatter(pred_t, pred_y, c=[c], s=70, alpha=0.9, marker='x', linewidths=1.8, zorder=2)
+            ax.scatter(pred_t, [typ + y_offset] * len(pred_t), c=[c], s=70, alpha=0.9, marker='x', linewidths=1.8, zorder=2)
     from matplotlib.patches import Patch
     handles = [Patch(facecolor=type_colors[typ % len(type_colors)], edgecolor='black', label=f'Type {typ}: ○ GT, × Gen') for typ in unique_types]
     ax.legend(handles=handles, loc='best', fontsize=8)
@@ -448,21 +467,65 @@ def plot_sequence_predictions(ax, true_times, true_types, pred_times, pred_types
     ax.set_ylabel('Event Type')
     ax.set_title(title)
     ax.set_yticks(y_ticks)
-    ax.grid(True, axis='y', alpha=0.3)  # horizontal lines only, no vertical
+    ax.grid(True, axis='y', alpha=0.3)
     ax.set_ylim(-0.5, y_max + 0.5)
 
-# Plot predictions for each domain
+
+def plot_sequence_predictions_paper(ax, true_times, true_types, pred_times, pred_types, title, domain_num_types=3,
+                                    forecast_start_time=None, show_annotation=False):
+    true_types = np.atleast_1d(true_types)
+    pred_types = np.atleast_1d(pred_types)
+    if forecast_start_time is not None:
+        ax.axvline(forecast_start_time, color='gray', linestyle='--', linewidth=1.8, alpha=0.85, label='Forecast start', zorder=1)
+    if show_annotation:
+        ax.text(0.98, 0.97, '× right of line: generated from context only',
+                transform=ax.transAxes, fontsize=8, verticalalignment='top', horizontalalignment='right',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.7), zorder=4)
+    valid = set(range(0, domain_num_types))
+    gt_types = sorted(set(t for t in true_types if t in valid)) or list(valid)
+    pred_in_domain = set(t for t in pred_types if t in valid)
+    unique_types = sorted(set(gt_types) | pred_in_domain) or list(valid)
+    y_max = domain_num_types - 1
+    y_ticks = list(range(0, domain_num_types))
+    y_offset = 0.12
+    for typ in unique_types:
+        c = type_colors[typ % len(type_colors)]
+        gt_mask = np.array(true_types) == typ
+        gt_t = [t for t, m in zip(true_times, gt_mask) if m]
+        if gt_t:
+            ax.scatter(gt_t, [typ - y_offset] * len(gt_t), c=[c], s=90, alpha=0.95, marker='o', edgecolors='black', linewidths=0.7, zorder=3)
+        pred_t = [pred_times[i] for i in range(len(pred_times)) if i < len(pred_types) and pred_types[i] == typ]
+        if pred_t:
+            ax.scatter(pred_t, [typ + y_offset] * len(pred_t), c=[c], s=60, alpha=0.95, marker='x', linewidths=1.6, zorder=2)
+    from matplotlib.patches import Patch
+    handles = [Patch(facecolor=type_colors[typ % len(type_colors)], edgecolor='black', label=f'Type {typ}: ○ GT, × Forecast') for typ in unique_types]
+    ax.legend(handles=handles, loc='upper right', fontsize=9)
+    ax.set_xlabel('Time', fontsize=11)
+    ax.set_ylabel('Event type', fontsize=11)
+    ax.set_title(title, fontsize=12, fontweight='bold')
+    ax.set_yticks(y_ticks)
+    ax.tick_params(axis='both', labelsize=10)
+    ax.grid(True, axis='y', alpha=0.35)
+    ax.set_ylim(-0.5, y_max + 0.5)
+
+
+def select_clean_sequence(test_data, min_events=10, max_events=55):
+    candidates = [(i, len(seq.times)) for i, seq in enumerate(test_data) if min_events <= len(seq.times) <= max_events]
+    if not candidates:
+        counts = [(i, len(seq.times)) for i, seq in enumerate(test_data)]
+        counts.sort(key=lambda x: x[1])
+        return test_data[counts[len(counts) // 2][0]]
+    candidates.sort(key=lambda x: x[1])
+    return test_data[candidates[len(candidates) // 2][0]]
+
+
+# Plot predictions per domain
 for domain_name in loaded_domains:
     print(f"\nPlotting predictions for {domain_name}...")
     num_event_types = loader.num_event_types_per_domain.get(domain_name, 3)
-
-    # Get test sequences
     test_data = loader.get_domain_data(domain_name, 'test')
-
-    # Select 3 sequences to plot
-    num_plots = min(3, len(test_data))
-
-    fig, axes = plt.subplots(num_plots, 2, figsize=(16, 4*num_plots))
+    num_plots = min(5, len(test_data))
+    fig, axes = plt.subplots(num_plots, 2, figsize=(18, 5.5 * num_plots))
     if num_plots == 1:
         axes = axes.reshape(1, -1)
 
@@ -471,44 +534,26 @@ for domain_name in loaded_domains:
         T_end = getattr(sequence, 'T', None) or (max(sequence.times) if sequence.times else 5.0)
         forecast_start_time = T_end / 2.0
 
-        # Pretrained: first half as context, generate second half
+        # Pretrained
         load_checkpoint_safe(model, pretrain_path, config['device'])
         ctx_t, ctx_typ, gen_t, gen_typ, true_t, true_typ = generate_second_half(
-            model, loader, sequence, config['device'], domain_name, verbose=False
-        )
-        pretrain_pred_times = ctx_t + gen_t
-        pretrain_pred_types = ctx_typ + gen_typ
+            model, loader, sequence, config['device'], domain_name)
+        plot_sequence_predictions(
+            axes[idx, 0], list(true_t), list(true_typ),
+            ctx_t + gen_t, ctx_typ + gen_typ,
+            f'{domain_name} - Pretrained (Seq {idx+1})',
+            domain_num_types=num_event_types, forecast_start_time=forecast_start_time)
 
-        # Finetuned: first half as context, generate second half
+        # Finetuned
         finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
         load_checkpoint_safe(model, finetuned_path, config['device'])
         ctx_t, ctx_typ, gen_t, gen_typ, true_t, true_typ = generate_second_half(
-            model, loader, sequence, config['device'], domain_name, verbose=False
-        )
-        finetune_pred_times = ctx_t + gen_t
-        finetune_pred_types = ctx_typ + gen_typ
-
-        # Plot: GT = full sequence (○), Generated = first half + model-generated second half (×), vertical line = forecast start
+            model, loader, sequence, config['device'], domain_name)
         plot_sequence_predictions(
-            axes[idx, 0],
-            list(true_t),
-            list(true_typ),
-            pretrain_pred_times,
-            pretrain_pred_types,
-            f'{domain_name} - Pretrained (Seq {idx+1}): first half → gen rest',
-            domain_num_types=num_event_types,
-            forecast_start_time=forecast_start_time,
-        )
-        plot_sequence_predictions(
-            axes[idx, 1],
-            list(true_t),
-            list(true_typ),
-            finetune_pred_times,
-            finetune_pred_types,
-            f'{domain_name} - Finetuned (Seq {idx+1}): first half → gen rest',
-            domain_num_types=num_event_types,
-            forecast_start_time=forecast_start_time,
-        )
+            axes[idx, 1], list(true_t), list(true_typ),
+            ctx_t + gen_t, ctx_typ + gen_typ,
+            f'{domain_name} - Finetuned (Seq {idx+1})',
+            domain_num_types=num_event_types, forecast_start_time=forecast_start_time)
     
     plt.tight_layout()
     plot_path = os.path.join(config['results_dir'], f'{domain_name}_predictions.png')
@@ -516,23 +561,56 @@ for domain_name in loaded_domains:
     print(f"  Saved: {plot_path}")
     plt.close()
 
-# Density/distribution plots: generated vs ground truth (event times and types) per domain
+# Paper figure
+print("\nGenerating paper figure (SurF forecasting across patterns)...")
+PAPER_PATTERN_NAMES = {
+    'sparse_spike': 'Sparse spike', 'dense_spike': 'Dense spike',
+    'type_per_period': 'Type per period', 'hawkes_cascade': 'Hawkes cascade',
+    'periodic_seasons': 'Periodic seasons', 'regime_switching': 'Regime switching',
+    'clustered_bursts': 'Clustered bursts', 'type_cascade': 'Type cascade',
+    'inhibitory_refractory': 'Inhibitory / refractory', 'slow_drift': 'Slow drift',
+    'alternating_dominant': 'Alternating dominant', 'periodic': 'Periodic',
+    'decay': 'Decay', 'bursty': 'Bursty', 'accel': 'Accelerating', 'poisson': 'Poisson',
+}
+n_patterns = len(loaded_domains)
+fig_paper, axes_paper = plt.subplots(n_patterns, 1, figsize=(10, 4 * n_patterns))
+if n_patterns == 1:
+    axes_paper = [axes_paper]
+for row, domain_name in enumerate(loaded_domains):
+    num_event_types = loader.num_event_types_per_domain.get(domain_name, 3)
+    test_data = loader.get_domain_data(domain_name, 'test')
+    sequence = select_clean_sequence(test_data, min_events=8, max_events=50)
+    T_end = getattr(sequence, 'T', None) or (max(sequence.times) if sequence.times else 5.0)
+    finetuned_path = os.path.join(config['results_dir'], f'finetuned_{domain_name}.pth')
+    load_checkpoint_safe(model, finetuned_path, config['device'])
+    ctx_t, ctx_typ, gen_t, gen_typ, true_t, true_typ = generate_second_half(
+        model, loader, sequence, config['device'], domain_name)
+    plot_sequence_predictions_paper(
+        axes_paper[row], list(true_t), list(true_typ),
+        ctx_t + gen_t, ctx_typ + gen_typ,
+        PAPER_PATTERN_NAMES.get(domain_name, domain_name.replace('_', ' ').title()),
+        domain_num_types=num_event_types, forecast_start_time=T_end / 2.0)
+plt.suptitle('SurF: Forecasting event sequences across patterns', fontsize=14, fontweight='bold', y=1.02)
+plt.tight_layout()
+paper_fig_path = os.path.join(config['results_dir'], 'surf_paper_figure1_forecasting.png')
+plt.savefig(paper_fig_path, dpi=200, bbox_inches='tight')
+print(f"  Saved: {paper_fig_path}")
+plt.close()
+
+# Distribution plots
 print("\nGenerating distribution/density plots (GT vs Generated)...")
 finetuned_path_base = os.path.join(config['results_dir'], 'finetuned_{}.pth')
 
 for domain_name in loaded_domains:
     num_event_types = loader.num_event_types_per_domain.get(domain_name, 3)
     test_data = loader.get_domain_data(domain_name, 'test')
-    all_gt_times = []
-    all_pred_times = []
-    all_gt_types = []
-    all_pred_types = []
+    all_gt_times, all_pred_times = [], []
+    all_gt_types, all_pred_types = [], []
 
     load_checkpoint_safe(model, finetuned_path_base.format(domain_name), config['device'])
     for sequence in test_data:
         ctx_t, ctx_typ, gen_t, gen_typ, true_t, true_typ = generate_second_half(
-            model, loader, sequence, config['device'], domain_name, verbose=False
-        )
+            model, loader, sequence, config['device'], domain_name)
         pred_times = ctx_t + gen_t
         pred_types = ctx_typ + gen_typ
         if not pred_times:
@@ -549,7 +627,6 @@ for domain_name in loaded_domains:
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
-    # (1) Event time density: GT vs Generated
     ax = axes[0]
     ax.hist(all_gt_times, bins=min(30, max(len(all_gt_times) // 5, 5)), density=True, alpha=0.6, label='Ground truth', color='steelblue', edgecolor='black')
     ax.hist(all_pred_times, bins=min(30, max(len(all_pred_times) // 5, 5)), density=True, alpha=0.6, label='Generated', color='coral', edgecolor='black')
@@ -571,7 +648,6 @@ for domain_name in loaded_domains:
     ax.legend()
     ax.grid(True, alpha=0.3, axis='y')
 
-    # (2) Event type distribution: counts GT vs Generated per type
     ax = axes[1]
     types = list(range(num_event_types))
     gt_counts = [np.sum(all_gt_types == k) for k in types]
@@ -594,7 +670,7 @@ for domain_name in loaded_domains:
     print(f"  Saved: {dist_path}")
     plt.close()
 
-# Create summary comparison plot
+# Summary comparison plot
 print("\nCreating summary comparison plot...")
 
 fig, axes = plt.subplots(1, 3, figsize=(18, 5))
@@ -604,16 +680,12 @@ titles = ['Time RMSE', 'Time MAE', 'Type Accuracy']
 
 for idx, (metric, title) in enumerate(zip(metrics_to_plot, titles)):
     ax = axes[idx]
-    
     pretrain_vals = [pretrain_results[d][metric] for d in loaded_domains]
     finetune_vals = [finetune_results[d][metric] for d in loaded_domains]
-    
     x = np.arange(len(loaded_domains))
     width = 0.35
-    
     ax.bar(x - width/2, pretrain_vals, width, label='Pretrained', alpha=0.8, color='red')
     ax.bar(x + width/2, finetune_vals, width, label='Finetuned', alpha=0.8, color='green')
-    
     ax.set_xlabel('Domain')
     ax.set_ylabel(title)
     ax.set_title(title)
@@ -640,4 +712,5 @@ for domain in loaded_domains:
     print(f"  - finetuned_{domain}.pth")
     print(f"  - {domain}_predictions.png")
     print(f"  - {domain}_distribution_gt_vs_generated.png")
+print(f"  - surf_paper_figure1_forecasting.png")
 print(f"  - summary_comparison.png")
