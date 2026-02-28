@@ -109,6 +109,8 @@ def run_enhanced_experiment(config: DictConfig):
         dropout=config['dropout'],
         epsilon=config.get('epsilon', 1e-4),
         num_mix_components=config.get('num_mix_components', 6),
+        use_conformer=config.get('use_conformer', False),
+        conformer_kernel_size=config.get('conformer_kernel_size', 31),
     )
     
     print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -165,6 +167,8 @@ def run_enhanced_experiment(config: DictConfig):
                 dropout=config['dropout'],
                 epsilon=config.get('epsilon', 1e-4),
                 num_mix_components=config.get('num_mix_components', 6),
+                use_conformer=config.get('use_conformer', False),
+                conformer_kernel_size=config.get('conformer_kernel_size', 31),
             )
             if os.path.exists(pretrain_path):
                 base_model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))

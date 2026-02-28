@@ -37,14 +37,25 @@ class SurFOptimizer():
 
     def choose_params(self, trial: optuna.Trial) -> Dict:
         self.float_space = self.cfg.float_search_space
+        self.categorical_space = self.cfg.categorical_search_space
 
         params = {
-            "lr": trial.suggest_float("lr", **self.float_space.lr),
+            "lr": trial.suggest_categorical("lr", self.categorical_space.lr),
+            "mask_prob": trial.suggest_categorical("mask_prob", self.categorical_space.mask_prob),
             "backbone_lr_factor": trial.suggest_float("backbone_lr_factor", **self.float_space.backbone_lr_factor),
             "forecast_loss_weight": trial.suggest_float("forecast_loss_weight", **self.float_space.forecast_loss_weight),
             # "type_loss_weight": trial.suggest_float("type_loss_weight", **self.float_space.type_loss_weight),
             # "forecast_loss_weight": trial.suggest_float("forecast_loss_weight", **self.float_space.forecast_loss_weight),
         }
+
+        if params["lr"] == 0.001:
+            params["batch_size"] = 128
+        elif params["lr"] == 0.0005:
+            params["batch_size"] = 256
+        elif params["lr"] == 0.0001:
+            params["batch_size"] = 512
+        else:
+            params["batch_size"] = 128
         
         params.update(OmegaConf.to_container(self.cfg.fixed_params, resolve=True))
 
@@ -81,7 +92,10 @@ class SurFOptimizer():
             transformer_layers=pretrain_config['transformer_layers'],
             transformer_heads=pretrain_config['transformer_heads'],
             dropout=pretrain_config['dropout'],
-            epsilon=pretrain_config['epsilon']
+            epsilon=pretrain_config['epsilon'],
+            num_mix_components=pretrain_config.get('num_mix_components', 6),
+            use_conformer=pretrain_config.get('use_conformer', False),
+            conformer_kernel_size=pretrain_config.get('conformer_kernel_size', 31),
         )
 
         pretrain_state_dict = torch.load(self.cfg.pretrained_model_path, map_location=self.device)

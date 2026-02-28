@@ -747,20 +747,20 @@ class SurFTrainer():
         combined_loss = time_loss + forecast_weight * forecast_loss_display + type_weight * type_loss + variance_weight * variance_for_total
 
         # ── Long-horizon loss (MoE only) ──
-        long_horizon_loss = torch.tensor(0.0, device=self.device)
-        if self.perform_long_horizon_loss and lambda_form == 'moe':
-            horizon_weights = self.long_horizon_scheduler.get_loss_weights()
-            long_horizon_loss = self._compute_moe_long_horizon_loss(
-                out_a, out_b, inter_event_times, lengths, horizon_weights)
-            if torch.isfinite(long_horizon_loss):
-                combined_loss = combined_loss + long_horizon_loss
+        # long_horizon_loss = torch.tensor(0.0, device=self.device)
+        # if self.perform_long_horizon_loss and lambda_form == 'moe':
+        #     horizon_weights = self.long_horizon_scheduler.get_loss_weights()
+        #     long_horizon_loss = self._compute_moe_long_horizon_loss(
+        #         out_a, out_b, inter_event_times, lengths, horizon_weights)
+        #     if torch.isfinite(long_horizon_loss):
+        #         combined_loss = combined_loss + long_horizon_loss
 
         result.update({
             'time_loss': time_loss,
             'type_loss': type_loss,
             'forecast_loss': forecast_loss_display,
             'variance_loss': variance_loss,
-            'long_horizon_loss': long_horizon_loss.detach(),
+            # 'long_horizon_loss': long_horizon_loss.detach(),
             'combined_loss': combined_loss,
             'type_accuracy': type_accuracy,
         })
@@ -907,8 +907,8 @@ class SurFTrainer():
             dev_total_loss = dev_metrics['loss']
             
             self.scheduler.step()
-            if self.long_horizon_scheduler is not None:
-                self.long_horizon_scheduler.step()
+            # if self.long_horizon_scheduler is not None:
+            #     self.long_horizon_scheduler.step()
             epoch_time = time.time() - epoch_start
             
             self.training_history['pretrain']['epochs'].append(epoch)
@@ -1138,8 +1138,8 @@ class SurFTrainer():
             
             train_loss, time_loss, type_loss, forecast_loss, variance_loss = self.finetune_epoch(domain_name, batch_size)
             self.scheduler.step()
-            if self.long_horizon_scheduler is not None:
-                self.long_horizon_scheduler.step()
+            # if self.long_horizon_scheduler is not None:
+            #     self.long_horizon_scheduler.step()
             
             dev_metrics = self.evaluate([domain_name], 'dev', batch_size)
             epoch_time = time.time() - epoch_start

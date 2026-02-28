@@ -2,11 +2,11 @@ domain: taxi
 
 base_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/
 
-hp_opt_dir: ${base_path}/dev_hp_opt/mle_type_and_forecast/${domain}/
-pretrained_model_path: ${base_path}/dev_tuned_results/mle_type_and_forecast/pretrained_foundation.pth
-pretrain_config_path: ${base_path}/dev_tuned_results/mle_type_and_forecast/config.json
-study_name: "dev_model_study"
-n_trials: 100
+hp_opt_dir: ${base_path}/moe_conformer_tuned_results/${domain}/
+pretrained_model_path: ${base_path}/moe_conformer_results/pretrained_foundation.pth
+pretrain_config_path: ${base_path}/moe_conformer_results/config.json
+study_name: "moe_conformer_study"
+n_trials: 50
 n_jobs: 1
 device: cuda
 
@@ -36,7 +36,6 @@ data:
     inter_time_mae_weights: [0.4, 0.2, 0.2, 0.1, 0.1] # should sum to 1
 
 fixed_params:
-  batch_size: 256
   num_epochs: 150
   patience: 10
   early_stopping_min_epochs: 10
@@ -46,21 +45,22 @@ fixed_params:
   min_lr: 1e-6
   perform_early_stopping: true
   loss_type: mle  # options: mle, matching
-  lambda_func_form: linear  # options: exp, linear
+  lambda_func_form: moe  # options: exp, linear, moe
   mask_prob: 0.0
   type_loss_weight: 1.0
   variance_loss_weight: 0.0
+  # Note: use_conformer and conformer_kernel_size are read from pretrain_config.json
+  # If you need to override them, add them to the pretrained model's config
   
+categorical_search_space:
+  lr: [0.001, 0.0005, 0.0001]
+  mask_prob: [0.1, 0.15, 0.2]
 
 float_search_space:
-    lr:
-      low: 1e-5
-      high: 1e-3
-      log: True
     backbone_lr_factor:
-      low: 0.1
+      low: 0.0
       high: 1.0
-      step: 0.1
+      step: 0.25
     forecast_loss_weight:
       low: 0.1
       high: 10

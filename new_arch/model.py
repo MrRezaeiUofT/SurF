@@ -194,6 +194,210 @@ def moe_matching_loss(
 
 
 # =============================================================================
+# Conformer Components
+# =============================================================================
+
+class Swish(nn.Module):
+    """Swish activation function: x * sigmoid(x)"""
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(x)
+
+
+class ConformerFeedForward(nn.Module):
+    """Feed-forward module with Swish activation and dropout.
+    
+    Architecture:
+        LayerNorm → Linear → Swish → Dropout → Linear → Dropout
+    """
+    def __init__(self, d_model: int, d_ff: int, dropout: float = 0.1):
+        super().__init__()
+        self.layer_norm = nn.LayerNorm(d_model)
+        self.linear1 = nn.Linear(d_model, d_ff)
+        self.swish = Swish()
+        self.dropout1 = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(d_ff, d_model)
+        self.dropout2 = nn.Dropout(dropout)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.layer_norm(x)
+        x = self.linear1(x)
+        x = self.swish(x)
+        x = self.dropout1(x)
+        x = self.linear2(x)
+        x = self.dropout2(x)
+        return x
+
+
+class ConformerConvolution(nn.Module):
+    """Convolution module with depthwise separable convolution.
+    
+    Architecture:
+        LayerNorm → Pointwise Conv → GLU → Depthwise Conv → BatchNorm → Swish → Pointwise Conv → Dropout
+    """
+    def __init__(self, d_model: int, kernel_size: int = 31, dropout: float = 0.1):
+        super().__init__()
+        self.layer_norm = nn.LayerNorm(d_model)
+        
+        # Pointwise expansion (with GLU, so we need 2x the channels)
+        self.pointwise_conv1 = nn.Conv1d(d_model, d_model * 2, kernel_size=1)
+        
+        # Depthwise convolution
+        self.depthwise_conv = nn.Conv1d(
+            d_model, d_model, kernel_size=kernel_size,
+            padding=(kernel_size - 1) // 2, groups=d_model
+        )
+        self.batch_norm = nn.BatchNorm1d(d_model)
+        self.swish = Swish()
+        
+        # Pointwise projection
+        self.pointwise_conv2 = nn.Conv1d(d_model, d_model, kernel_size=1)
+        self.dropout = nn.Dropout(dropout)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (batch, seq_len, d_model)
+        Returns:
+            (batch, seq_len, d_model)
+        """
+        x = self.layer_norm(x)
+        
+        # Transpose for conv1d: (batch, d_model, seq_len)
+        x = x.transpose(1, 2)
+        
+        # Pointwise expansion + GLU
+        x = self.pointwise_conv1(x)
+        x = F.glu(x, dim=1)  # Splits along channel dim and applies gating
+        
+        # Depthwise convolution
+        x = self.depthwise_conv(x)
+        x = self.batch_norm(x)
+        x = self.swish(x)
+        
+        # Pointwise projection
+        x = self.pointwise_conv2(x)
+        x = self.dropout(x)
+        
+        # Transpose back: (batch, seq_len, d_model)
+        x = x.transpose(1, 2)
+        return x
+
+
+class ConformerBlock(nn.Module):
+    """Single Conformer block with Macaron-style feed-forward.
+    
+    Architecture:
+        x → FF(x/2) → MHSA(x) → Conv(x) → FF(x/2) → LayerNorm → output
+        
+    Each sub-module has a residual connection.
+    """
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        kernel_size: int = 31,
+        dropout: float = 0.1
+    ):
+        super().__init__()
+        
+        # Two feed-forward modules (Macaron-style)
+        self.ff1 = ConformerFeedForward(d_model, d_ff, dropout)
+        self.ff2 = ConformerFeedForward(d_model, d_ff, dropout)
+        
+        # Multi-head self-attention
+        self.mhsa_layer_norm = nn.LayerNorm(d_model)
+        self.mhsa = nn.MultiheadAttention(
+            d_model, n_heads, dropout=dropout, batch_first=True
+        )
+        self.mhsa_dropout = nn.Dropout(dropout)
+        
+        # Convolution module
+        self.conv = ConformerConvolution(d_model, kernel_size, dropout)
+        
+        # Final layer norm
+        self.final_layer_norm = nn.LayerNorm(d_model)
+        
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        key_padding_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: (batch, seq_len, d_model)
+            attn_mask: (seq_len, seq_len) or (batch*n_heads, seq_len, seq_len)
+            key_padding_mask: (batch, seq_len)
+        Returns:
+            (batch, seq_len, d_model)
+        """
+        # First FF module (half-step residual)
+        residual = x
+        x = residual + 0.5 * self.ff1(x)
+        
+        # Multi-head self-attention
+        residual = x
+        x = self.mhsa_layer_norm(x)
+        x_attn, _ = self.mhsa(
+            x, x, x,
+            attn_mask=attn_mask,
+            key_padding_mask=key_padding_mask,
+            need_weights=False
+        )
+        x = residual + self.mhsa_dropout(x_attn)
+        
+        # Convolution module
+        residual = x
+        x = residual + self.conv(x)
+        
+        # Second FF module (half-step residual)
+        residual = x
+        x = residual + 0.5 * self.ff2(x)
+        
+        # Final layer norm
+        x = self.final_layer_norm(x)
+        
+        return x
+
+
+class ConformerEncoder(nn.Module):
+    """Stack of Conformer blocks."""
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        num_layers: int,
+        kernel_size: int = 31,
+        dropout: float = 0.1
+    ):
+        super().__init__()
+        self.layers = nn.ModuleList([
+            ConformerBlock(d_model, n_heads, d_ff, kernel_size, dropout)
+            for _ in range(num_layers)
+        ])
+    
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        src_key_padding_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: (batch, seq_len, d_model)
+            mask: causal mask (seq_len, seq_len)
+            src_key_padding_mask: padding mask (batch, seq_len)
+        Returns:
+            (batch, seq_len, d_model)
+        """
+        for layer in self.layers:
+            x = layer(x, attn_mask=mask, key_padding_mask=src_key_padding_mask)
+        return x
+
+
+# =============================================================================
 # SurFModel — updated with MoE intensity
 # =============================================================================
 
@@ -224,10 +428,13 @@ class SurFModel(nn.Module):
                  transformer_heads: int = 8,
                  dropout: float = 0.1,
                  epsilon: float = 1e-4,
-                 num_mix_components: int = 6):
+                 num_mix_components: int = 6,
+                 use_conformer: bool = False,
+                 conformer_kernel_size: int = 31):
         super(SurFModel, self).__init__()
         self.epsilon = epsilon
         self.num_mix_components = num_mix_components
+        self.use_conformer = use_conformer
 
         # Learnable time normalization parameters
         self.register_buffer('abs_time_mean', torch.tensor(0.0))
@@ -244,21 +451,33 @@ class SurFModel(nn.Module):
         self.dtime = d_time
         self.inter_time_embedding = TemporalEncoding(d_time, dropout=dropout)
 
-        # Transformer Encoder
+        # Sequence Encoder (Conformer or Transformer)
         d_model = time_embedding_dim + type_embedding_dim + d_time
         self.d_model = d_model
 
-        transformer_encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, 
-            nhead=transformer_heads,
-            dim_feedforward=transformer_ff_dim,
-            dropout=dropout,
-            batch_first=True,
-            norm_first=True
-        )
-        self.transformer_encoder = nn.TransformerEncoder(
-            transformer_encoder_layer, num_layers=transformer_layers
-        )
+        if use_conformer:
+            # Use Conformer encoder
+            self.encoder = ConformerEncoder(
+                d_model=d_model,
+                n_heads=transformer_heads,
+                d_ff=transformer_ff_dim,
+                num_layers=transformer_layers,
+                kernel_size=conformer_kernel_size,
+                dropout=dropout
+            )
+        else:
+            # Use standard Transformer encoder
+            transformer_encoder_layer = nn.TransformerEncoderLayer(
+                d_model=d_model, 
+                nhead=transformer_heads,
+                dim_feedforward=transformer_ff_dim,
+                dropout=dropout,
+                batch_first=True,
+                norm_first=True
+            )
+            self.encoder = nn.TransformerEncoder(
+                transformer_encoder_layer, num_layers=transformer_layers
+            )
 
         # Type predictor (unchanged)
         self.type_net = nn.Sequential(
@@ -326,7 +545,11 @@ class SurFModel(nn.Module):
         inter_time_emb = self.inter_time_embedding(inter_time_seq)
 
         history_input = torch.cat([type_emb, abs_time_emb, inter_time_emb], dim=-1)
-        x = self.transformer_encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask)
+        
+        if self.use_conformer:
+            x = self.encoder(history_input, mask=causal_mask, src_key_padding_mask=src_key_padding_mask)
+        else:
+            x = self.encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask)
 
         type_logits = self.type_net(x)
         weights, rates = self.intensity_head(x)

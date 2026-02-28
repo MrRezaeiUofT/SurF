@@ -311,6 +311,8 @@ def main(cfg):
         dropout=train_cfg['dropout'],
         epsilon=train_cfg.get('epsilon', 1e-4),
         num_mix_components=train_cfg.get('num_mix_components', 6),
+        use_conformer=train_cfg.get('use_conformer', False),
+        conformer_kernel_size=train_cfg.get('conformer_kernel_size', 31),
     ).to(device)
 
     state_dict = torch.load(os.path.join(eval_cfg['train_path'], eval_cfg['model_name']), map_location=device)
@@ -381,7 +383,7 @@ if __name__ == "__main__":
 
     cfg = {
         "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/dev_tuned_results/mle_type_and_forecast",
+            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/moe_conformer_results",
 
             'num_sequences': 100,
             "forecast_times_num_examples": 10
