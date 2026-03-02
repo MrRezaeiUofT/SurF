@@ -1,5 +1,5 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/moe_conformer_results/
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_moe_conformer/small
 
 domains:
   - taxi
@@ -15,8 +15,9 @@ transformer_ff_dim: 256
 transformer_layers: 4
 transformer_heads: 8
 use_conformer: true  # if true, use Conformer encoder instead of Transformer
-conformer_kernel_size: 31  # kernel size for Conformer conv module (only used if use_conformer=true)
+conformer_kernel_size: 15  # kernel size for Conformer conv module (only used if use_conformer=true)
 dropout: 0.1
+# dataset_fraction: 0.1
 
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
@@ -46,16 +47,16 @@ batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_s
 pretrain_batch_size: 256
 finetune_batch_size: 512
 weight_decay: 0.00002
-type_loss_weight: 1
+type_loss_weight: 10
 
-forecast_loss_weight: 0.3537621561950544
+forecast_loss_weight: 1
 variance_loss_weight: 0
 
-mask_prob: 0.15
+mask_prob: 0.0
 device: cuda
 random_seed: 42
-pretrain: false
-finetune: true
+pretrain: true
+finetune: false
 
 finetune_domains:
   # - taxi

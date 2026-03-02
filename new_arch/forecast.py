@@ -7,7 +7,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import os
 import traceback
-from copy import deepcopy
+import hydra
+from omegaconf import DictConfig, OmegaConf
 
 
 def evaluate_forecasting_separately(context_seqs: List[EventSequence],
@@ -379,121 +380,84 @@ def main(cfg):
 
     plot_forecasting_simple(eval_cfg, context_seqs, forecast_seqs, pred_forecast_seqs, num_examples=eval_cfg['forecast_times_num_examples'])
 
-if __name__ == "__main__":
-
-    cfg = {
-        "general":{    
-            "train_path": "/home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/moe_conformer_results",
-
-            'num_sequences': 100,
-            "forecast_times_num_examples": 10
-            },
-        "eval_domains": {
-            'amazon':
-            {   
-                'dataset_name': 'amazon',
-                'min_seq_len': 40,
-                'context_size': 30,
-                'forecast_horizon': 10,
-            },
-            'stackoverflow':
-            {
-                'dataset_name': 'stackoverflow',
-                'min_seq_len': 50,
-                'context_size': 30,
-                'forecast_horizon': 10,
-            },
-            'taxi':
-            {
-                'dataset_name': 'taxi',
-                'min_seq_len': 35,
-                'context_size': 25,
-                'forecast_horizon': 10,
-            },
-            'earthquake':
-            {
-                'dataset_name': 'earthquake',
-                'min_seq_len': 15,
-                'context_size': 10,
-                'forecast_horizon': 5,
-            },
-            'retweet':
-            {
-                'dataset_name': 'retweet',
-                'min_seq_len': 30,
-                'context_size': 20,
-                'forecast_horizon': 10,
-            },
-        }
-    }
+@hydra.main(version_base=None, config_path=".", config_name="config_forecast")
+def run(cfg: DictConfig):
+    """Main entry point for forecasting evaluation using Hydra configuration."""
 
     # first, forecast using the pretrained model
-    for dataset, dataset_cfg in cfg['eval_domains'].items():
-        print("\n\n==============================")
-        print(f"Evaluating for pretrained model on dataset: {dataset}")
+    if cfg.general.evaluate_pretrained:
+        for dataset, dataset_cfg in cfg['eval_domains'].items():
+            print("\n\n==============================")
+            print(f"Evaluating for pretrained model on dataset: {dataset}")
 
-        with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
-            train_cfg = json.load(f)
+            with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
+                train_cfg = json.load(f)
 
-        if dataset not in train_cfg['domains']:
-            print(f"Skipping dataset {dataset} as it was not in training domains.")
-            continue
-        
-        try:
-            overrides = {
-                'model_name': f'pretrained_foundation.pth',
-                'forecast_analysis_plot_name': f'surf_forecasting_analysis_{dataset}.png',
-                'eval_json_name': f'surf_forecasting_evaluation_{dataset}.json',
-                'eval_separate_json_name': f'surf_forecasting_evaluation_separate_{dataset}.json',
-                'forecast_times_plot_name': f'forecast_times_{dataset}.png',
-                "predictions_name": f'surf_forecasting_predictions_{dataset}.json',
-                "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'pretrained', dataset)
-            }
-
-            eval_cfg = deepcopy(dataset_cfg)
-            eval_cfg.update(overrides)
-            eval_cfg.update(cfg['general'])
-            eval_cfg = {'eval_cfg': eval_cfg}
-            # load json config
+            if dataset not in train_cfg['domains']:
+                print(f"Skipping dataset {dataset} as it was not in training domains.")
+                continue
             
-            eval_cfg.update({'train_cfg': train_cfg})
-            main(eval_cfg)
-        except Exception as e:
-            print(f"Error evaluating on dataset {dataset}: {e}")
-            traceback.print_exc()
+            try:
+                overrides = {
+                    'model_name': f'pretrained_foundation.pth',
+                    'forecast_analysis_plot_name': f'surf_forecasting_analysis_{dataset}.png',
+                    'eval_json_name': f'surf_forecasting_evaluation_{dataset}.json',
+                    'eval_separate_json_name': f'surf_forecasting_evaluation_separate_{dataset}.json',
+                    'forecast_times_plot_name': f'forecast_times_{dataset}.png',
+                    "predictions_name": f'surf_forecasting_predictions_{dataset}.json',
+                    "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'pretrained', dataset)
+                }
 
-    # # next, forecast using the fine-tuned models
+                # Convert DictConfig to regular dict
+                eval_cfg = OmegaConf.to_container(dataset_cfg, resolve=True)
+                eval_cfg.update(overrides)
+                eval_cfg.update(OmegaConf.to_container(cfg['general'], resolve=True))
+                eval_cfg = {'eval_cfg': eval_cfg}
+                # load json config
+                
+                eval_cfg.update({'train_cfg': train_cfg})
+                print("EVAL CONFIG:", eval_cfg)
+                main(eval_cfg)
+            except Exception as e:
+                print(f"Error evaluating on dataset {dataset}: {e}")
+                traceback.print_exc()
 
-    for dataset, dataset_cfg in cfg['eval_domains'].items():
-        print("\n\n==============================")
-        print(f"Evaluating for fine-tuned model on dataset: {dataset}")
+    # next, forecast using the fine-tuned models
+    if cfg.general.evaluate_finetuned:
+        for dataset, dataset_cfg in cfg['eval_domains'].items():
+            print("\n\n==============================")
+            print(f"Evaluating for fine-tuned model on dataset: {dataset}")
 
-        with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
-            train_cfg = json.load(f)
+            with open(os.path.join(cfg['general']['train_path'], "config.json"), "r") as f:
+                train_cfg = json.load(f)
 
-        if dataset not in train_cfg['domains']:
-            print(f"Skipping dataset {dataset} as it was not in training domains.")
-            continue
-        
-        try:
-            overrides = {
-                'model_name': f'finetuned_{dataset}.pth',
-                'forecast_analysis_plot_name': f'finetuned_{dataset}.png',
-                'eval_json_name': f'surf_forecasting_evaluation_finetuned_{dataset}.json',
-                'eval_separate_json_name': f'surf_forecasting_evaluation_separate_finetuned_{dataset}.json',
-                'forecast_times_plot_name': f'forecast_times_finetuned_{dataset}.png',
-                'predictions_name': f'surf_forecasting_predictions_finetuned_{dataset}.json',
-                "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'finetuned', dataset)
-            }
-
-            eval_cfg = deepcopy(dataset_cfg)
-            eval_cfg.update(overrides)
-            eval_cfg.update(cfg['general'])
-            eval_cfg = {'eval_cfg': eval_cfg}
-            # load json config
+            if dataset not in train_cfg['domains']:
+                print(f"Skipping dataset {dataset} as it was not in training domains.")
+                continue
             
-            eval_cfg.update({'train_cfg': train_cfg})
-            main(eval_cfg)
-        except Exception as e:
-            print(f"Error evaluating on dataset {dataset}: {e}")
-            traceback.print_exc()
+            try:
+                overrides = {
+                    'model_name': f'finetuned_{dataset}.pth',
+                    'forecast_analysis_plot_name': f'finetuned_{dataset}.png',
+                    'eval_json_name': f'surf_forecasting_evaluation_finetuned_{dataset}.json',
+                    'eval_separate_json_name': f'surf_forecasting_evaluation_separate_finetuned_{dataset}.json',
+                    'forecast_times_plot_name': f'forecast_times_finetuned_{dataset}.png',
+                    'predictions_name': f'surf_forecasting_predictions_finetuned_{dataset}.json',
+                    "eval_save_path": os.path.join(cfg['general']['train_path'], 'forecasting_results', 'finetuned', dataset)
+                }
+
+                # Convert DictConfig to regular dict
+                eval_cfg = OmegaConf.to_container(dataset_cfg, resolve=True)
+                eval_cfg.update(overrides)
+                eval_cfg.update(OmegaConf.to_container(cfg['general'], resolve=True))
+                eval_cfg = {'eval_cfg': eval_cfg}
+                # load json config
+                
+                eval_cfg.update({'train_cfg': train_cfg})
+                main(eval_cfg)
+            except Exception as e:
+                print(f"Error evaluating on dataset {dataset}: {e}")
+                traceback.print_exc()
+
+if __name__ == "__main__":
+    run()

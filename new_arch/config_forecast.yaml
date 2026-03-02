@@ -1,0 +1,37 @@
+general:
+  train_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_moe_conformer/small
+  num_sequences: 100
+  forecast_times_num_examples: 10
+  evaluate_pretrained: true
+  evaluate_finetuned: false
+
+eval_domains:
+  amazon:
+    dataset_name: amazon
+    min_seq_len: 40
+    context_size: 30
+    forecast_horizon: 10
+  
+  stackoverflow:
+    dataset_name: stackoverflow
+    min_seq_len: 50
+    context_size: 30
+    forecast_horizon: 10
+  
+  taxi:
+    dataset_name: taxi
+    min_seq_len: 35
+    context_size: 25
+    forecast_horizon: 10
+  
+  earthquake:
+    dataset_name: earthquake
+    min_seq_len: 15
+    context_size: 10
+    forecast_horizon: 5
+  
+  retweet:
+    dataset_name: retweet
+    min_seq_len: 30
+    context_size: 20
+    forecast_horizon: 10
