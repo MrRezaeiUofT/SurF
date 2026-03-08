@@ -18,6 +18,13 @@ from dataclasses import dataclass
 # import hydra
 from data import EventSequence
 
+try:
+    from mamba_ssm.modules.mamba_simple import Mamba
+    MAMBA_AVAILABLE = True
+except ImportError:
+    MAMBA_AVAILABLE = False
+    print("Warning: mamba_ssm not installed. Install with: pip install mamba-ssm")
+
 warnings.filterwarnings('ignore')
 
 
@@ -398,6 +405,95 @@ class ConformerEncoder(nn.Module):
 
 
 # =============================================================================
+# Mamba Type Prediction Head
+# =============================================================================
+
+class MambaTypePredictionHead(nn.Module):
+    """Mamba-based type prediction with residual type embedding connection.
+    
+    Architecture:
+        concat(encoder_output, original_type_emb) → Mamba layers → type_logits
+    
+    Benefits:
+    - Causal by design (no masking needed)
+    - Selective state mechanism learns relevant type patterns
+    - Linear complexity O(L) vs transformer's O(L²)
+    - Residual type embeddings preserve pure type sequence information
+    """
+    def __init__(self, 
+                 d_model: int, 
+                 type_embedding_dim: int,
+                 output_dim: int,
+                 n_layers: int = 2, 
+                 d_state: int = 16,
+                 d_conv: int = 4,
+                 expand: int = 2,
+                 dropout: float = 0.1):
+        super().__init__()
+        
+        if not MAMBA_AVAILABLE:
+            raise ImportError("mamba_ssm is required. Install with: pip install mamba-ssm")
+        
+        self.d_model = d_model
+        self.type_embedding_dim = type_embedding_dim
+        
+        # Project concatenated input [encoder_output, type_emb] to mamba dimension
+        input_dim = d_model + type_embedding_dim
+        self.input_proj = nn.Linear(input_dim, d_model)
+        self.input_norm = nn.LayerNorm(d_model)
+        
+        # Stack of Mamba blocks for causal type modeling
+        self.mamba_layers = nn.ModuleList([
+            Mamba(
+                d_model=d_model,
+                d_state=d_state,
+                d_conv=d_conv,
+                expand=expand
+            )
+            for _ in range(n_layers)
+        ])
+        
+        # Layer norms for each Mamba block
+        self.layer_norms = nn.ModuleList([
+            nn.LayerNorm(d_model) for _ in range(n_layers)
+        ])
+        
+        self.dropout = nn.Dropout(dropout)
+        
+        # Output projection to type embedding space
+        self.output_proj = nn.Linear(d_model, output_dim)
+    
+    def forward(self, encoder_output: torch.Tensor, type_emb: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            encoder_output: (batch, seq_len, d_model) - shared encoder output
+            type_emb: (batch, seq_len, type_embedding_dim) - original type embeddings
+        
+        Returns:
+            type_logits: (batch, seq_len, output_dim) - type prediction logits
+        """
+        # Concatenate encoder features with original type embeddings
+        # This gives Mamba both contextualized and raw type information
+        x = torch.cat([encoder_output, type_emb], dim=-1)  # (B, L, d_model + type_emb_dim)
+        
+        # Project to Mamba dimension
+        x = self.input_proj(x)  # (B, L, d_model)
+        x = self.input_norm(x)
+        
+        # Apply Mamba layers with residual connections
+        for mamba_layer, layer_norm in zip(self.mamba_layers, self.layer_norms):
+            residual = x
+            x = layer_norm(x)
+            x = mamba_layer(x) + residual
+            x = self.dropout(x)
+        
+        # Project to type logits
+        type_logits = self.output_proj(x)  # (B, L, output_dim)
+        
+        return type_logits
+
+
+# =============================================================================
 # SurFModel — updated with MoE intensity
 # =============================================================================
 
@@ -430,11 +526,19 @@ class SurFModel(nn.Module):
                  epsilon: float = 1e-4,
                  num_mix_components: int = 6,
                  use_conformer: bool = False,
-                 conformer_kernel_size: int = 31):
+                 conformer_kernel_size: int = 31,
+                 use_mamba_type: bool = True,
+                 mamba_n_layers: int = 2,
+                 mamba_d_state: int = 16):
         super(SurFModel, self).__init__()
         self.epsilon = epsilon
         self.num_mix_components = num_mix_components
         self.use_conformer = use_conformer
+        self.use_mamba_type = use_mamba_type and MAMBA_AVAILABLE
+        
+        if use_mamba_type and not MAMBA_AVAILABLE:
+            print("Warning: use_mamba_type=True but mamba_ssm not available. Falling back to MLP.")
+            self.use_mamba_type = False
 
         # Learnable time normalization parameters
         self.register_buffer('abs_time_mean', torch.tensor(0.0))
@@ -444,6 +548,7 @@ class SurFModel(nn.Module):
         
         # Type embedding
         self.type_embedding = nn.Embedding(num_types, type_embedding_dim)
+        self.register_buffer('valid_type_mask', None)  # (num_types,)
 
         # Temporal encodings (learnable sinusoidal bases)
         self.absolute_time_embedding = TemporalEncoding(time_embedding_dim, dropout=dropout * 0.5)
@@ -479,14 +584,27 @@ class SurFModel(nn.Module):
                 transformer_encoder_layer, num_layers=transformer_layers
             )
 
-        # Type predictor (unchanged)
-        self.type_net = nn.Sequential(
-            nn.Linear(d_model, pred_net_hidden_dim),
-            nn.LayerNorm(pred_net_hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout * 0.5),
-            nn.Linear(pred_net_hidden_dim, type_embedding_dim)
-        )
+        # Type predictor - Mamba-based or MLP fallback
+        if self.use_mamba_type:
+            self.type_predictor = MambaTypePredictionHead(
+                d_model=d_model,
+                type_embedding_dim=type_embedding_dim,
+                output_dim=type_embedding_dim,
+                n_layers=mamba_n_layers,
+                d_state=mamba_d_state,
+                d_conv=4,
+                expand=2,
+                dropout=dropout
+            )
+        else:
+            # Fallback to original MLP
+            self.type_net = nn.Sequential(
+                nn.Linear(d_model, pred_net_hidden_dim),
+                nn.LayerNorm(pred_net_hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout * 0.5),
+                nn.Linear(pred_net_hidden_dim, type_embedding_dim)
+            )
 
         # ── NEW: replaces intensity_net + slope_net ──
         self.intensity_head = MixtureOfExponentialsHead(
@@ -495,6 +613,17 @@ class SurFModel(nn.Module):
             num_components=num_mix_components,
             dropout=dropout,
         )
+
+    def set_valid_types_for_domain(self, valid_type_indices: List[int]):
+        """Call this before finetuning on a specific domain.
+        
+        Args:
+            valid_type_indices: List of type IDs that exist in this domain
+        """
+        num_types = self.type_embedding.num_embeddings
+        mask = torch.zeros(num_types, dtype=torch.bool)
+        mask[valid_type_indices] = True
+        self.valid_type_mask = mask
 
     # ─────────────────────────────────────────────────────────────
     # Time normalization (unchanged)
@@ -540,19 +669,27 @@ class SurFModel(nn.Module):
         """
         abs_time_seq, inter_time_seq = self.normalize_times(abs_time_seq, inter_time_seq)
 
+        # Store original type embeddings for Mamba residual connection
         type_emb = self.type_embedding(type_seq)
         abs_time_emb = self.absolute_time_embedding(abs_time_seq)
         inter_time_emb = self.inter_time_embedding(inter_time_seq)
 
         history_input = torch.cat([type_emb, abs_time_emb, inter_time_emb], dim=-1)
         
+        # Shared encoder for both tasks
         if self.use_conformer:
-            x = self.encoder(history_input, mask=causal_mask, src_key_padding_mask=src_key_padding_mask)
+            encoder_output = self.encoder(history_input, mask=causal_mask, src_key_padding_mask=src_key_padding_mask)
         else:
-            x = self.encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask)
+            encoder_output = self.encoder(history_input, src_key_padding_mask=src_key_padding_mask, mask=causal_mask)
 
-        type_logits = self.type_net(x)
-        weights, rates = self.intensity_head(x)
+        # Type prediction branch - Mamba with type embedding residual or MLP
+        if self.use_mamba_type:
+            type_logits = self.type_predictor(encoder_output, type_emb)
+        else:
+            type_logits = self.type_net(encoder_output)
+        
+        # Intensity prediction branch - unchanged
+        weights, rates = self.intensity_head(encoder_output)
 
         return type_logits, weights, rates
 
@@ -604,21 +741,34 @@ class SurFModel(nn.Module):
         else:
             raise ValueError(f"Unknown loss_type: {loss_type}")
         
-        # ── Type loss (unchanged logic) ──
+        # Type loss with masking
         all_type_emb = self.type_embedding.weight
         type_scores = torch.matmul(type_logits[:, :-1, :], all_type_emb.T)
+        # (batch, seq_len-1, num_types)
+
+        # Apply masking if in domain-specific mode
+        if self.valid_type_mask is not None:
+            # Set invalid type logits to -inf
+            type_scores = type_scores.masked_fill(
+                ~self.valid_type_mask.unsqueeze(0).unsqueeze(0), 
+                float('-inf')
+            )
+        
         type_targets = target_types[:, 1:]
         
+        # Standard cross-entropy (now only over valid types)
         if pred_mask is not None:
             type_loss = F.cross_entropy(
                 type_scores.reshape(-1, all_type_emb.shape[0]),
                 type_targets.reshape(-1),
-                reduction='none')
+                reduction='none'
+            )
             type_loss = (type_loss * pred_mask.reshape(-1)).sum() / pred_mask.sum().clamp(min=1.0)
         else:
             type_loss = F.cross_entropy(
                 type_scores.reshape(-1, all_type_emb.shape[0]),
-                type_targets.reshape(-1))
+                type_targets.reshape(-1)
+            )
         
         total_loss = temporal_loss + type_loss_weight * type_loss
         

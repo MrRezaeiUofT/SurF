@@ -1,9 +1,9 @@
 general:
-  train_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_moe_conformer/small
+  train_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/moe_mamba_test
   num_sequences: 100
   forecast_times_num_examples: 10
-  evaluate_pretrained: true
-  evaluate_finetuned: false
+  evaluate_pretrained: false
+  evaluate_finetuned: true
 
 eval_domains:
   amazon:

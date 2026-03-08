@@ -111,6 +111,9 @@ def run_enhanced_experiment(config: DictConfig):
         num_mix_components=config.get('num_mix_components', 6),
         use_conformer=config.get('use_conformer', False),
         conformer_kernel_size=config.get('conformer_kernel_size', 31),
+        use_mamba_type=config.get('use_mamba_type', True),
+        mamba_n_layers=config.get('mamba_n_layers', 2),
+        mamba_d_state=config.get('mamba_d_state', 16),
     )
     
     print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
@@ -120,6 +123,7 @@ def run_enhanced_experiment(config: DictConfig):
     
     # Pre-train
     if config.get('pretrain', True):
+        model.valid_type_mask = None 
         trainer.pretrain(config['pretrain_epochs'], config.get('pretrain_batch_size', config['batch_size']), config['pretrain_lr'], config['pretrain_patience'],
                          config['pretrain_early_stopping_min_epochs'], perform_early_stopping=config.get('pretrain_perform_early_stopping', False),
                         min_lr=config['pretrain_min_lr'])
@@ -155,7 +159,9 @@ def run_enhanced_experiment(config: DictConfig):
         for domain_name in loaded_domains:
             if domain_name not in config.get("finetune_domains", loaded_domains):
                 continue
-
+            domain_types = list(range(loader.starting_type_index_per_domain[domain_name],
+                                 loader.num_event_types_per_domain[domain_name]))
+            print(f"Domain types for {domain_name}: {domain_types}")
             base_model = SurFModel(
                 num_types=loader.max_event_types + 1, # +1 for EOS token
                 time_embedding_dim=config['time_embedding_dim'],
@@ -169,6 +175,9 @@ def run_enhanced_experiment(config: DictConfig):
                 num_mix_components=config.get('num_mix_components', 6),
                 use_conformer=config.get('use_conformer', False),
                 conformer_kernel_size=config.get('conformer_kernel_size', 31),
+                use_mamba_type=config.get('use_mamba_type', True),
+                mamba_n_layers=config.get('mamba_n_layers', 2),
+                mamba_d_state=config.get('mamba_d_state', 16),
             )
             if os.path.exists(pretrain_path):
                 base_model.load_state_dict(torch.load(pretrain_path, map_location=config['device']))

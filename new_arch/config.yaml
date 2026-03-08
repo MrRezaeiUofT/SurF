@@ -1,5 +1,5 @@
 data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
-results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/model_scaling_moe_conformer/small
+results_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/moe_mamba_test
 
 domains:
   - taxi
@@ -8,61 +8,65 @@ domains:
   - earthquake
   - amazon
 
-time_embedding_dim: 32
-type_embedding_dim: 32
+time_embedding_dim: 16
+type_embedding_dim: 16
 pred_net_hidden_dim: 64
-transformer_ff_dim: 256
-transformer_layers: 4
-transformer_heads: 8
-use_conformer: true  # if true, use Conformer encoder instead of Transformer
+transformer_ff_dim: 128
+transformer_layers: 2
+transformer_heads: 4
+use_conformer: false  # if true, use Conformer encoder instead of Transformer
 conformer_kernel_size: 15  # kernel size for Conformer conv module (only used if use_conformer=true)
+use_mamba_type: true  # if true, use Mamba for type prediction with residual type embedding connection
+mamba_n_layers: 2  # number of Mamba layers for type prediction (only used if use_mamba_type=true)
+mamba_d_state: 16  # state dimension for Mamba (only used if use_mamba_type=true)
 dropout: 0.1
 # dataset_fraction: 0.1
 
 freeze_foundation: false
 loss_type: mle  # options: mle, matching
 lambda_func_form: moe    # options: exp, linear, moe (mixture of exponentials)
-num_mix_components: 12    # number of components for MoE lambda (used when lambda_func_form: moe)
+num_mix_components: 3    # number of components for MoE lambda (used when lambda_func_form: moe)
 
 pretrain_epochs: 100
-pretrain_lr: 0.001
-pretrain_min_lr: 1e-6 # note that this is the min_eta param for CosineAnnealingLR
+pretrain_lr: 0.0005
+pretrain_min_lr: 1e-5 # note that this is the min_eta param for CosineAnnealingLR
 pretrain_patience: 10
 pretrain_early_stopping_min_epochs: 30
 pretrain_perform_early_stopping: true
 
 finetune_epochs: 150
 finetune_lr: 0.0005
+finetune_min_lr: 1e-5
 finetune_backbone_lr_factor: 1.0 # multiplier for the learning rate of the backbone during finetuning
 
 finetune_warmup_start_factor: 0.5
 finetune_warmup_end_factor: 5.0
 finetune_warmup_total_iters: 5
-finetune_min_lr: 1e-6
+
 finetune_patience: 10
 finetune_early_stopping_min_epochs: 10
 finetune_perform_early_stopping: true
 
-batch_size: 256  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
+batch_size: 128  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
 pretrain_batch_size: 256
-finetune_batch_size: 512
+finetune_batch_size: 128
 weight_decay: 0.00002
-type_loss_weight: 10
 
-forecast_loss_weight: 1
+type_loss_weight: 1
+forecast_loss_weight: 5
 variance_loss_weight: 0
 
 mask_prob: 0.0
 device: cuda
 random_seed: 42
-pretrain: true
-finetune: false
+pretrain: false
+finetune: true
 
 finetune_domains:
-  # - taxi
-  # - stackoverflow
-  # - retweet
-  # - earthquake
+  - taxi
+  - stackoverflow
+  - retweet
+  - earthquake
   - amazon
 
 # long_horizon:

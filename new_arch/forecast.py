@@ -314,6 +314,9 @@ def main(cfg):
         num_mix_components=train_cfg.get('num_mix_components', 6),
         use_conformer=train_cfg.get('use_conformer', False),
         conformer_kernel_size=train_cfg.get('conformer_kernel_size', 31),
+        use_mamba_type=train_cfg.get('use_mamba_type', True),
+        mamba_n_layers=train_cfg.get('mamba_n_layers', 2),
+        mamba_d_state=train_cfg.get('mamba_d_state', 16),
     ).to(device)
 
     state_dict = torch.load(os.path.join(eval_cfg['train_path'], eval_cfg['model_name']), map_location=device)

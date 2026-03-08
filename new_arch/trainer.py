@@ -902,7 +902,7 @@ class SurFTrainer():
             dev_metrics = self.evaluate(all_domains, 'dev', batch_size)
             dev_time_loss = dev_metrics['surf_loss']
             dev_type_loss = dev_metrics['type_loss']
-            dev_forecast_loss = dev_metrics['time_rmse']**2
+            dev_forecast_loss = dev_metrics['time_rmse']
             dev_variance_loss = dev_metrics['variance_loss']
             dev_total_loss = dev_metrics['loss']
             
@@ -1105,10 +1105,10 @@ class SurFTrainer():
         # self.optimizer = optim.Adam(trainable_params, lr=learning_rate)
 
         
-        warmup_scheduler = LambdaLR(self.optimizer, 
-                                    lr_lambda=lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor)
-        main_scheduler = CosineAnnealingLR(self.optimizer, T_max=num_epochs, eta_min=min_lr)
-        self.scheduler = SequentialLR(self.optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[5])
+        # warmup_scheduler = LambdaLR(self.optimizer, 
+        #                             lr_lambda=lambda epoch: (warmup_end_factor - warmup_start_factor) / warmup_total_iters * epoch + warmup_start_factor)
+        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=num_epochs, eta_min=min_lr)
+        # self.scheduler = SequentialLR(self.optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[5])
         
         self.training_history['finetune'][domain_name] = {
 
@@ -1292,7 +1292,7 @@ class SurFTrainer():
             avg_variance_loss = 0.0
         
         avg_loss = (avg_time_loss
-                    + self.config.get("forecast_loss_weight", 1.0) * avg_rmse ** 2
+                    + self.config.get("forecast_loss_weight", 1.0) * avg_rmse
                     + self.config.get("type_loss_weight", 1.0) * avg_type_loss
                     + self.config.get("variance_loss_weight", 1.0) * avg_variance_loss)
         
