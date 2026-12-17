@@ -1,0 +1,19 @@
+# Data and run outputs
+data/
+baseline_results/
+outputs/
+multirun/
+jobs/
+logs/
+*.out
+*.log
+examples/outputs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# OS
+.DS_Store

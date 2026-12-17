@@ -1,0 +1,127 @@
+# Fine-tune-only hyperparameter optimization.
+# Searches: lr, batch_size, patience, finetune_time_loss_weight, finetune_type_loss_weight, finetune_forecast_loss_weight.
+
+base_path: /project/6101781/tejasb/foundation_modeling
+hp_opt_dir: ${base_path}/new_surf_finetune_hp_opt
+study_name: new_surf_finetune_study
+n_trials: 100
+n_jobs: 1
+device: cuda
+optuna_storage: null
+optuna_load_if_exists: true
+
+# Path to pretrained checkpoint used to initialize every trial.
+pretrained_checkpoint: ${base_path}/new_surf_results_v5/combined_all/pretrained_foundation.pth
+
+# Optional: pass a pretraining hp_tuning trial_result.json.
+# If provided, model architecture fields are copied from trial_result.params.
+pretrained_trial_result: null
+
+# Safety guard for checkpoint/model compatibility after filtering missing keys.
+min_pretrained_key_match_ratio: 0.95
+
+sampler:
+  _target_: optuna.samplers.TPESampler
+  seed: 42
+  n_startup_trials: 10
+
+pruner:
+  _target_: optuna.pruners.MedianPruner
+  n_startup_trials: 5
+  n_warmup_steps: 5
+
+data:
+  data_dir: /project/6101781/tejasb/foundation_modeling/data
+  domains:
+    - taxi
+    - stackoverflow
+    - retweet
+    - earthquake
+    - amazon
+    - taobao
+  random_seed: 42
+
+time_preprocessing:
+  mode: surf_default
+
+# Target dataset for this finetune tuning run.
+# Override per sbatch job, e.g. finetune_domain=retweet.
+finetune_domain: taxi
+
+# Model architecture is fixed (not tuned). This must match the pretrained model.
+fixed_model_params:
+  time_embedding_dim: 64
+  type_embedding_dim: 64
+  pred_net_hidden_dim: 128
+  transformer_ff_dim: 128
+  transformer_layers: 3
+  transformer_heads: 4
+  epsilon: 1e-4
+  num_mix_components: 12
+  encoder_type: transformer
+  time_encoding: multiscale
+  conv_kernel_size: 31
+  use_conformer_pre_encoder: true
+  conformer_pre_encoder_layers: 2
+  conformer_pre_encoder_scale: 1.0
+  type_refinement_layers: 4
+  type_refinement_heads: 4
+  intensity_variant: moe
+  num_csb_basis: 12
+  num_glq_points: 8
+  num_glq_log_intensity_refs: 3
+
+# Trainer/loss settings fixed during tuning.
+# long_horizon is intentionally omitted; hp_tuning_finetune.py injects a safe default.
+fixed_trainer_params:
+  epsilon: 1e-4
+  weight_decay: 1e-4
+  loss_type: mle
+  lambda_func_form: moe
+  intensity_variant: glq
+  matching_loss_beta: 0.1
+  matching_loss_anneal: true
+  train_only_validation: false
+  finetune_anchor_reg_weight: 0.01
+  finetune_scheduled_sampling_max: 0.0
+  mask_prob: 0.2
+
+  # Loss weights (grouped for readability)
+  finetune_time_loss_weight: 0.2
+  finetune_forecast_loss_weight: 1.0
+  finetune_type_loss_weight: 1.0
+  variance_loss_weight: 0.0
+
+finetune:
+  num_epochs: 350
+  batch_size: 512
+  patience: 30
+  early_stopping_min_epochs: 100
+  perform_early_stopping: true
+  warmup_start_factor: 0.5
+  warmup_end_factor: 5.0
+  warmup_total_iters: 5
+  min_lr: 1e-6
+
+categorical_search_space:
+  batch_size: [128, 256, 512]
+  patience: [20, 30, 40, 50]
+
+# Only these are optimized.
+float_search_space:
+  lr:
+    low: 1e-5
+    high: 1e-3
+    log: true
+  finetune_time_loss_weight:
+    low: 0.1
+    high: 2.0
+    log: true
+  finetune_type_loss_weight:
+    low: 0.5
+    high: 5.0
+    log: true
+  finetune_forecast_loss_weight:
+    low: 0.5
+    high: 5.0
+    log: true

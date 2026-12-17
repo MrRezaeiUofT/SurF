@@ -1,0 +1,163 @@
+data_dir: /project/6101781/tejasb/foundation_modeling/data
+# results_dir: required - pass via CLI, e.g. python -m surf.main results_dir=/path/to/results
+results_dir: /project/6101781/tejasb/foundation_modeling/masked_v4_training/v3
+domains:
+  - taxi
+  - stackoverflow
+  - retweet
+  - earthquake
+  - amazon
+  - taobao
+# Domains  to fine-tune on.
+# - null: fine-tune all loaded domains from `domains`
+# - list: fine-tune only the listed subset
+# Example: [amazon, earthquake]
+finetune_domains: ["earthquake", "amazon", "taobao"]
+
+# Leave-one-out mode:
+# - set leave_one_out: true
+# - remove/comment one dataset from `domains` (that dataset is treated as held-out)
+# - during training, type inputs are masked to 0 with probability leave_one_out_train_type_mask_prob
+# - during forecasting, type inputs are masked to 0 for all steps
+leave_one_out: false
+leave_one_out_train_type_mask_prob: 0.5
+leave_one_out_forecast_mask_all_types: true
+
+# Time preprocessing for real pickle datasets (see data.MultiDomainTPPDataLoader).
+# mode: surf_default — sort by time, recenter to first event, nudge if first time is 0, min inter-arrival floor.
+# mode: adiff_aligned — pickle list order, cumsum of time_since_last_event; no sort/recenter/nudge (closer to ADiff4TPP).
+# Omit this block or set null to use surf_default.
+time_preprocessing:
+  mode: surf_default
+  # Optional overrides when mode is surf_default:
+  # sort_events_by_time: true
+  # recenter_to_first_event: true
+  # nudge_first_event_if_zero: true
+  # min_inter_arrival: 1.0e-6
+  # prefer_inter_arrival_from_pickle: false
+
+# When true: real domains load only train.pkl + test.pkl (dev.pkl not required). Dev split is empty;
+# trainer runs validation-style metrics, early stopping, and checkpoint selection on the train split.
+# History JSON keys stay dev_* for compatibility; logs label metrics as Val(train).
+# With finetune_primary_checkpoint: loss | type_acc | rmse, those criteria use the same (train) split.
+train_only_validation: false
+
+time_embedding_dim: 32
+type_embedding_dim: 32
+pred_net_hidden_dim: 64
+transformer_ff_dim: 64
+transformer_layers: 3
+transformer_heads: 4
+dropout: 0.1
+time_encoding: multiscale  # options: multiscale, linear
+conv_kernel_size: 31     # depthwise conv kernel for the conformer pre-encoder (odd number)
+# Optional conformer pre-encoder before the main encoder.
+# Use when you want local convolutional context as an extra embedding.
+use_conformer_pre_encoder: false
+conformer_pre_encoder_layers: 2
+conformer_pre_encoder_scale: 1.0
+# Type refinement tower: dedicated causal transformer layers for type prediction only.
+type_refinement_layers: 3
+type_refinement_heads: 4
+
+freeze_foundation: false
+loss_type: mle  # options: mle, matching, hybrid
+num_mix_components: 6    # number of components for the MoE amortized intensity (intensity_variant: moe)
+# Amortized cumulative intensity variant:
+#   moe — Mixture-of-Exponentials (default, closed-form, monotonically decaying)
+#   csb — Cumulative Softplus Basis (universal approximator, arbitrary intensity shapes)
+#   glq — Gauss-Legendre Quadrature (free-form positive intensity via MLP)
+intensity_variant: glq
+num_csb_basis: 12       # M basis functions for CSB (type head sees 3M concat: α, β, δ per basis)
+num_glq_points: 12         # Q quadrature points for GLQ variant
+num_glq_log_intensity_refs: 3  # log λ̃(Δt_k|h) features for type head (rest = MLP on h); try 4–5 if J is large
+# Matching regularizer (paper Eq. 13-14) coefficient for hybrid loss
+matching_loss_beta: 0.1
+matching_loss_anneal: true  # linearly anneal beta toward 0 during training
+
+pretrain_epochs: 100
+pretrain_lr: 0.00037189273639296806
+pretrain_min_lr: 1e-6 # note that this is the min_eta param for CosineAnnealingLR
+pretrain_patience: 15
+pretrain_early_stopping_min_epochs: 30
+pretrain_perform_early_stopping: true
+# Domain-balanced pretraining: upsample small domains and downsample large ones so every
+# domain contributes equally to gradient, time statistics, and dev early-stopping.
+pretrain_domain_balanced: true
+
+# Loss weights (grouped for readability)
+# Pretraining weights
+# Time loss (MLE / matching) coefficient during pretraining.
+pretrain_time_loss_weight: 1.0
+pretrain_type_loss_weight: 0.6435114521157175
+# Forecast loss during pre-training. 0.0 = MLE only; a small value (e.g. 0.05–0.1) couples the
+# forecast head during phase-1 without dominating (watch stability on combined pretrain).
+pretrain_forecast_loss_weight: 4.041624410890036
+
+# Finetuning weights
+# Time loss (MLE / matching) coefficient during finetuning.
+finetune_time_loss_weight: 0.2
+finetune_type_loss_weight_per_domain: { taxi: 1.0, amazon: 1.0, earthquake: 1.0, taobao: 1.0, stackoverflow: 1.0, retweet: 1.0 }
+# Per-dataset forecast-loss weights during finetuning.
+finetune_forecast_loss_weight_per_domain: { taxi: 1.0, amazon: 1.0, earthquake: 1.0, taobao: 1.0, stackoverflow: 1.0, retweet: 1.0 }
+
+# Shared weight used in both pretraining and finetuning
+variance_loss_weight: 0.0
+
+finetune_epochs: 350
+finetune_lr: 0.0001
+finetune_warmup_start_factor: 0.5
+finetune_warmup_end_factor: 5.0
+finetune_warmup_total_iters: 5
+finetune_min_lr: 1e-6
+finetune_patience: 30
+finetune_early_stopping_min_epochs: 100
+finetune_perform_early_stopping: true
+# L2 anchor regularization weight: penalises drift from pre-trained weights to prevent
+# catastrophic forgetting.  0.0 disables it; 0.01 is a gentle but effective constraint.
+finetune_anchor_reg_weight: 0.01
+# Scheduled sampling ceiling during fine-tuning (independent of pretrain scheduled_sampling_max).
+# Disabled (0.0) by default: feeding bad type predictions as training inputs when accuracy
+# is already low creates a destructive feedback loop.
+finetune_scheduled_sampling_max: 0.0
+# Forecast evaluation defaults used by forecast.py and long-horizon OTD evaluation.
+finetune_forecast_context_size: 20
+finetune_forecast_horizon: 5
+# Save both best RMSE and best type-accuracy checkpoints in addition to primary (best by loss)
+finetune_save_both_best_models: true
+# Which checkpoint finetuned_<domain>.pth reflects after training: loss (dev combined loss),
+# type_acc (best dev type accuracy), or rmse (best dev time RMSE). Default loss for backward compatibility.
+finetune_primary_checkpoint: loss
+
+batch_size: 64  # fallback for eval when pretrain_batch_size / finetune_batch_size not set
+pretrain_batch_size: 512
+# Smaller fine-tune batch gives more gradient updates per epoch for small datasets
+# (taxi/stackoverflow/taobao have only ~1300-1400 sequences; 1024 = just 1 batch/epoch).
+finetune_batch_size: 128
+weight_decay: 1e-4
+# Type CE label smoothing (0 = off). Applied only when loss uses full vocabulary (pretrain); disabled during finetuned domain-masked CE.
+type_label_smoothing: 0.05
+# Scheduled sampling during pre-training (fine-tuning uses finetune_scheduled_sampling_max above).
+scheduled_sampling_max: 0.5
+mask_prob: 0.2
+device: cuda
+random_seed: 42
+pretrain: false
+finetune: true
+
+epsilon: 1e-4
+
+# EasyTPP / ADiff-aligned one-step benchmark (predicted Δt + type) written under results_dir.
+# See main.py ``one_step_benchmark`` in enhanced_results.json.
+run_one_step_benchmark: true
+# Per-batch probability of conditioning the type head on Newton-predicted τ instead of
+# ground-truth τ (0 = off). Supported for intensity_variant moe, csb, and glq.
+type_tau_predicted_mix_prob: 0.0
+# Long-horizon event-sequence OTD (Mei et al. / ADiff test_otd-style); expensive, default off.
+run_long_horizon_otd_eval: false
+long_horizon_otd_context_size: null  # null → use finetune_forecast_context_size
+long_horizon_otd_horizon: null       # null → max(long_horizon_otd_pred_lens)
+long_horizon_otd_pred_lens: [5, 10]
+long_horizon_otd_trans_cost: 1.0
+long_horizon_otd_del_cost: [1.0]
+

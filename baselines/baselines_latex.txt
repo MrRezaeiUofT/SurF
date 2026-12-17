@@ -1,0 +1,42 @@
+\begin{table}[ht]
+\small
+\centering
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{0.95}
+\caption{Next-event prediction: time RMSE / type accuracy (\%).
+\textbf{Bold} = best, \underline{underline} = second-best. ``--'' = not
+reported. $^{\dagger}$ DTPP conditions its mark prediction on the
+ground-truth next-event time, which biases its type accuracy upward.
+Single-run point estimates; trial-level
+$\sigma_{\mathrm{RMSE}}{\approx}0.058$ from \S\ref{exp:ablations}.}
+\label{tab:nextevent}
+\resizebox{\columnwidth}{!}{%
+\footnotesize
+\begin{tabular}{l|cccccc}
+\toprule
+\textbf{Model} & \textbf{Amazon} & \textbf{Retweet} & \textbf{Taxi} & \textbf{Earthquake} & \textbf{StackOverflow} & \textbf{Taobao} \\
+\midrule
+MHP     & 0.635 / 24.1 & 22.92 / 44.3 & 0.382 / 90.5 & -- / --      & 1.388 / 35.0 & 0.539 / 31.9 \\
+RMTPP   & 0.620 / 31.9 & 22.31 / 55.9 & 0.371 / 90.5 & 2.087 / 45.1 & 1.376 / 35.0 & 0.531 / 44.2 \\
+NHP     & 0.621 / 32.9 & 21.90 / 60.0 & 0.369 / \underline{91.5} & 2.294 / 45.2 & 1.372 / 45.0 & 0.531 / 44.2 \\
+SAHP    & 0.619 / 32.3 & 22.40 / 58.4 & 0.372 / 90.3 & 1.832 / 44.3 & 1.375 / 43.9 & 0.532 / 45.4 \\
+AttNHP  & 0.621 / 34.7 & 22.19 / 59.9 & 0.370 / 91.3 & 1.853 / 45.1 & 1.374 / 45.0 & 0.531 / 46.4 \\
+THP     & 0.621 / 33.9 & 22.01 / 58.5 & 0.370 / 91.3 & 2.357 / 45.0 & 1.374 / 45.0 & 0.531 / 46.4 \\
+ODETPP  & 0.620 / 34.2 & 22.48 / 56.8 & 0.371 / 89.5 & 66.37 / 44.8 & 1.374 / 43.2 & 0.533 / 44.6 \\
+FullyNN & 0.615 / --   & 21.92 / --   & 0.373 / --   & 2.330 / --   & 1.375 / --   & 0.529 / --   \\
+IFTPP   & 0.618 / 32.5 & 22.18 / \underline{60.3} & 0.377 / 91.4 & 2.550 / 46.7 & 1.374 / 43.2 & 0.531 / 44.6 \\
+DTPP    & 0.346 / \textbf{40.9}$^{\dagger}$ & 17.89 / 60.0$^{\dagger}$ & \textbf{0.283} / \textbf{92.9}$^{\dagger}$ & 1.372 / \textbf{47.3}$^{\dagger}$ & \underline{1.034} / \textbf{49.6}$^{\dagger}$ & 0.224 / 59.9$^{\dagger}$ \\
+NJDTPP  & -- / --      & 17.50 / \textbf{60.8} & 0.296 / 90.8 & 1.420 / 47.2 & 1.112 / \underline{46.9} & \underline{0.130} / 48.6 \\
+GRUwE   & 0.611 / \underline{38.8} & 22.21 / 59.2 & 0.369 / 91.4 & -- / --      & 1.369 / 44.7 & -- / --      \\
+TimesFM & 0.386 / --   & 17.69 / --   & 0.316 / --   & 1.367 / --   & 1.149 / --   & 0.131 / --   \\
+\midrule
+\textsc{SurF-MoE} (joint) & \underline{0.343} / 34.4 & 16.04 / 59.2 & 0.491 / 89.7 & 1.541 / 47.1 & 1.255 / 44.8 & 0.231 / \underline{60.0} \\
+\textsc{SurF-MoE} (fine)  & \textbf{0.336} / 34.7 & 16.23 / 59.7 & 0.311 / 89.5 & \underline{1.258} / 47.0 & 1.077 / 45.1 & 0.189 / \textbf{60.3} \\
+\textsc{SurF-CSB} (joint) & 0.410 / 30.4 & 15.89 / 56.8 & 0.456 / 90.3 & 1.294 / 47.1 & 1.104 / 44.5 & 0.369 / 51.5 \\
+\textsc{SurF-CSB} (fine)  & 0.409 / 33.1 & 15.81 / 59.5 & 0.288 / 90.5 & 1.256 / \underline{47.2} & 1.039 / 44.7 & 0.224 / 57.2 \\
+\textsc{SurF-GLQ} (joint) & 0.477 / 33.3 & \underline{15.80} / 59.1 & 0.330 / 88.2 & 1.294 / \underline{47.2} & 1.098 / 44.4 & \textbf{0.126} / 53.4 \\
+\textsc{SurF-GLQ} (fine)  & 0.409 / 34.2 & \textbf{15.78} / 59.8 & \underline{0.286} / 90.9 & \textbf{1.228} / \textbf{47.3} & \textbf{1.018} / 44.6 & \textbf{0.126} / 56.2 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}

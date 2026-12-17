@@ -1,0 +1,125 @@
+# =============================================================================
+# SurF hyperparameter search — best practices
+# =============================================================================
+# Run: python hp_tuning.py  (from SurF/hp_tuning/; uses Hydra + Optuna)
+#
+# 1. Sampler: TPE (Tree-structured Parzen Estimator) is sample-efficient; good
+#    for 50–200 trials. For more trials consider TPESampler(n_startup_trials=20).
+# 2. Pruning: MedianPruner needs intermediate reports (trial.report(metric, step)
+#    in the training loop). hp_tuning.py currently does not report per-epoch;
+#    pruning is effectively inactive. To enable: add a callback in pretrain() that
+#    reports dev loss each epoch and call trial.should_prune().
+# 3. Parallelism: n_jobs=1 is safe (one GPU). For n_jobs>1 use a storage backend:
+#    optuna.create_study(..., storage="sqlite:///optuna.db", load_if_exists=True).
+# 4. Search space: dims satisfy transformer_ff > emb*2.5 and pred_net < transformer_ff.
+#    Add time_encoding / encoder_type / num_mix_components to categorical_search_space
+#    if you want to search over them (and pass them in hp_tuning.py).
+# =============================================================================
+
+# Override base_path from CLI if needed: python hp_tuning.py base_path=/your/path
+base_path: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/
+
+hp_opt_dir: ${base_path}/amortized_hp_opt/
+study_name: "new_surf_study"
+n_trials: 120
+n_jobs: 1
+device: cuda
+optuna_storage: null
+optuna_load_if_exists: true
+
+sampler:
+  _target_: optuna.samplers.TPESampler
+  seed: 42
+  n_startup_trials: 10  # random trials before TPE kicks in
+
+# Pruner (effective only if trial.report() is called each epoch in objective)
+pruner:
+  _target_: optuna.pruners.MedianPruner
+  n_startup_trials: 5
+  n_warmup_steps: 20
+
+data:
+  data_dir: /home/tejasb/projects/aip-rahulgk/tejasb/foundation_modeling/data
+  domains:
+    - taxi
+    - stackoverflow
+    - retweet
+    - earthquake
+    - amazon
+    - taobao
+  random_seed: 42
+
+# Align data preprocessing with config.yaml defaults.
+time_preprocessing:
+  mode: surf_default
+train_only_validation: false
+
+fixed_params:
+  batch_size: 512
+  dropout: 0.1
+  weight_decay: 1e-4
+  num_epochs: 100
+  patience: 15
+  early_stopping_min_epochs: 30
+  perform_early_stopping: true
+  loss_type: mle  # options: mle, matching
+  lambda_func_form: moe  # options: exp, linear, moe (must match model; use moe for SurFModel)
+  intensity_variant: glq  # fixed per study; choose one of: moe, csb, glq
+  mask_prob: 0.2
+
+  # Loss weights (grouped for readability)
+  pretrain_time_loss_weight: 1.0
+  variance_loss_weight: 0.0
+
+  matching_loss_beta: 0.1
+  matching_loss_anneal: true
+  pretrain_domain_balanced: true
+  epsilon: 1e-4
+  num_mix_components: 6
+  time_encoding: multiscale
+  encoder_type: transformer
+  # Fixed architecture/control params from config.yaml for pretrain tuning
+  transformer_layers: 4
+  transformer_heads: 4
+  conv_kernel_size: 31
+  conformer_pre_encoder_layers: 2
+  conformer_pre_encoder_scale: 1.0
+  type_refinement_layers: 4
+  type_refinement_heads: 4
+  scheduled_sampling_max: 0.5
+  type_label_smoothing: 0.05
+
+categorical_search_space:
+  # (time_emb, type_emb), transformer_ff, pred_net — constraint: transformer_ff > emb*2.5, pred_net < transformer_ff
+  dims:
+    - [64, 128, 128]
+
+  transformer_layers: [4]
+  transformer_heads: [4]
+  use_conformer_pre_encoder: [true, false]
+  batch_size: [128, 256, 512]
+  # Basis/quadrature hyperparameters:
+  # - if intensity_variant == csb, num_csb_basis is used
+  # - otherwise, num_glq_points and num_glq_log_intensity_refs are used
+  num_csb_basis: [8, 12, 16]
+  num_glq_points: [4, 8, 12]
+  num_glq_log_intensity_refs: [3, 4, 5]
+
+  # Uncomment to search over encoder and time encoding (then pass in hp_tuning.py choose_params + SurFModel)
+  # time_encoding: [multiscale, linear]
+  # encoder_type: [transformer, conformer]
+  # num_mix_components: [6, 12]
+
+float_search_space:
+    lr:
+      low: 1e-5
+      high: 1e-3
+      log: True
+    pretrain_type_loss_weight:
+      low: 0.5
+      high: 5.0
+      log: True
+    pretrain_forecast_loss_weight:
+      low: 0.5
+      high: 5.0
+      log: True

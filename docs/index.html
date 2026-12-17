@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SurF: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets</title>
+  <meta name="description" content="SurF learns the time-rescaling map of event streams and runs it both ways: events to unit-free Exp(1) noise for training, noise to events for forecasting and generation. One set of weights trains across datasets and forecasts datasets it has never seen. ICLR 2027.">
+  <meta property="og:title" content="SurF: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets">
+  <meta property="og:description" content="One unit-free noise for every event stream: noising, denoising and zero-shot forecasting with SurF (ICLR 2027).">
+  <meta property="og:image" content="https://mrrezaeiuoft.github.io/SurF/static/img/teaser.png?v=877db3a">
+  <meta property="og:url" content="https://mrrezaeiuoft.github.io/SurF/">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232a9d8f'/%3E%3Cpath d='M6 22c5 0 5-12 10-12s5 12 10 12' stroke='white' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&family=JetBrains+Mono&display=swap">
+  <link rel="stylesheet" href="static/css/style.css?v=lite1">
+  <script>
+    // Pick the theme before the page paints: the saved choice, else the system setting.
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("surf-theme"); } catch (e) {}
+      var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+    window.MathJax = {
+      tex: { inlineMath: [["\\(", "\\)"]], displayMath: [["\\[", "\\]"]] },
+      svg: { fontCache: "global" },
+      options: { skipHtmlTags: ["script", "noscript", "style", "textarea", "pre", "code"] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body>
+
+<button class="theme-switch" id="theme-switch" aria-label="Switch between light and dark theme" title="Light / dark">
+  <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-5 1.2 3h-2.4L12 2zm0 20-1.2-3h2.4L12 22zM2 12l3-1.2v2.4L2 12zm20 0-3 1.2v-2.4L22 12zM4.9 4.9l3 1.3-1.7 1.7-1.3-3zm14.2 14.2-3-1.3 1.7-1.7 1.3 3zM4.9 19.1l1.3-3 1.7 1.7-3 1.3zM19.1 4.9l-1.3 3-1.7-1.7 3-1.3z"/></svg>
+  <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.7 14.6A8.5 8.5 0 0 1 9.4 3.3a8.5 8.5 0 1 0 11.3 11.3z"/></svg>
+</button>
+
+<header class="hero wrap">
+  <span class="venue-pill">ICLR 2027</span>
+  <h1><span class="name">SurF</span>: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets</h1>
+  <div class="authors">
+    <span>Mohammad R. Rezaei<sup>1,2</sup></span>
+    <span>Tejas Balaji<sup>1,2</sup></span>
+    <span>Rahul G. Krishnan<sup>1,2</sup></span>
+  </div>
+  <div class="affils">
+    <span><sup>1</sup>University of Toronto</span>
+    <span><sup>2</sup>Vector Institute</span>
+  </div>
+  <div class="links">
+    <a class="btn" href="https://arxiv.org/abs/2605.14069">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l5 5v15H6V2zm8 1.5V8h4.5L14 3.5zM8 12h10v1.6H8V12zm0 3.4h10V17H8v-1.6zm0 3.4h7v1.6H8v-1.6z"/></svg>
+      Paper
+    </a>
+    <a class="btn" href="https://arxiv.org/pdf/2605.14069">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11.2l4-4 1.4 1.4L12 17l-5.4-5.4L8 10.2l4 4V3h0zM5 19h14v2H5v-2z"/></svg>
+      PDF
+    </a>
+    <a class="btn" href="https://github.com/MrRezaeiUofT/SurF">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0C17.3 4.3 18.3 4.6 18.3 4.6c.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.5 11.5 0 0 0 12 .5z"/></svg>
+      Code
+    </a>
+    <a class="btn" href="https://colab.research.google.com/github/MrRezaeiUofT/SurF/blob/main/examples/synthetic_example.ipynb">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4l-6 8 6 8 1.6-1.2L4.5 12l5.1-6.8L8 4zm8 0-1.6 1.2 5.1 6.8-5.1 6.8L16 20l6-8-6-8z"/></svg>
+      Colab notebook
+    </a>
+    <a class="btn ghost" href="#bibtex">BibTeX</a>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="teaser steps" id="steps">
+    <div class="step-tabs" role="tablist" aria-label="SurF in three steps">
+      <button role="tab" class="step-tab" id="tab-encoding" aria-controls="step-panel" aria-selected="true"
+              data-src="static/img/scene_encoding.gif?v=lite2" data-ms="10400"
+              data-alt="Encoding: events of three types, each with its own intensity, drop onto one noise axis while the CDF of their rescaled gaps fills in and matches Exp(1).">
+        <span class="num">①</span> Encoding<span class="bar"></span></button>
+      <button role="tab" class="step-tab" id="tab-generation" aria-controls="step-panel" aria-selected="false"
+              data-src="static/img/scene_generation.gif?v=lite2" data-ms="11400"
+              data-alt="Generation: a multi-type event stream is generated autoregressively; each noise draw is mapped back to the time of the next event, its type picks its lane, and the new event (gold outline) conditions the next intensities.">
+        <span class="num">②</span> Generation<span class="bar"></span></button>
+      <button role="tab" class="step-tab" id="tab-zeroshot" aria-controls="step-panel" aria-selected="false"
+              data-src="static/img/scene_zeroshot.gif?v=lite2" data-ms="18700"
+              data-alt="Zero-shot in-context learning and forecasting: a dataset the model never saw, in a new time unit and fed as times only, is encoded to Exp(1) noise and its future is forecast with the same weights, without retraining.">
+        <span class="num">③</span> Zero&#8209;shot in&#8209;context<span class="bar"></span></button>
+    </div>
+    <div class="frame" id="step-panel" role="tabpanel" aria-labelledby="tab-encoding">
+      <img id="step-img" src="static/img/scene_encoding.gif?v=lite2" width="800" height="480"
+           alt="Encoding: events of three types, each with its own intensity, drop onto one noise axis while the CDF of their rescaled gaps fills in and matches Exp(1).">
+    </div>
+    <div class="step-caps">
+      <p class="caption" data-step="encoding"><b>① Encoding.</b> \(z=\Lambda_\theta(t)\) maps events of every type onto one noise axis, where the gaps are \(\mathrm{Exp}(1)\).</p>
+      <p class="caption" data-step="generation" hidden><b>② Generation.</b> Draw \(z\sim\mathrm{Exp}(1)\), solve \(\Lambda_\theta(\Delta t\mid h)=z\), draw the type; repeat to generate multi-type streams autoregressively.</p>
+      <p class="caption" data-step="zeroshot" hidden><b>③ Zero-shot in-context.</b> Same weights, unseen dataset, new time unit: it reads the context and forecasts, with no retraining.</p>
+    </div>
+    <p class="caption steps-note">From the trained SurF-GLQ of the <a href="https://github.com/MrRezaeiUofT/SurF/tree/main/examples">synthetic data example</a>.</p>
+  </div>
+
+  <div class="tldr">
+    <strong>TL;DR.</strong> Time rescaling maps <em>every</em> point process to the same Exp(1) noise.
+    SurF learns that map and runs it both ways, so <strong>one model</strong> trains across datasets in different clocks and forecasts datasets it has <strong>never seen</strong>.
+  </div>
+
+  <details class="abstract">
+    <summary>Abstract</summary>
+    <p>Irregularly sampled multivariate event streams are hard to model with forecasters built for regularly sampled series: inter-event intervals span orders of magnitude, and time units differ from one corpus to the next. We propose Survival Flows or <strong>SurF</strong>, an event forecasting model built on the fact that the Time Rescaling Theorem (TRT) maps <em>every</em> point process to the same i.i.d. unit-rate exponential target. SurF learns the cumulative intensity that realizes this map; its output is unit-free comprising a single set of weights, with no per-dataset parameters, can be learned across heterogeneous event-stream datasets. We build a Transformer encoder to represent three monotone parameterizations of the cumulative intensity function that require no Monte Carlo integration to evaluate the likelihood (two closed-form, one a deterministic per-interval quadrature rule) enabling fast and accurate gradient estimation to learn the map.</p>
+    <p>On six real-world benchmarks, SurF attains the best next-event time RMSE on 5/6 and closely tails the best on Taxi. Under a leave-one-out protocol, in which the target corpus is excluded from training and model selection, SurF-GLQ attains lower time RMSE than these baselines trained the same way on 5/6 datasets and lower held-out NLL than DTPP on all six; on Amazon, Earthquake and Taobao it even matches or beats the baselines trained on the target corpus.</p>
+  </details>
+</div>
+
+<nav class="toc" aria-label="Sections">
+  <ul>
+    <li><a href="#problem">The problem</a></li>
+    <li><a href="#idea">Noising &amp; denoising</a></li>
+    <li><a href="#heads">Three heads</a></li>
+    <li><a href="#results">Results</a></li>
+    <li><a href="#zeroshot">Zero-shot</a></li>
+    <li><a href="#try">Try it</a></li>
+    <li><a href="#bibtex">BibTeX</a></li>
+  </ul>
+</nav>
+
+<main class="wrap">
+
+  <!-- ============================================================ problem -->
+  <section id="problem">
+    <p class="kicker">The problem</p>
+    <h2>Every dataset ticks in its own clock</h2>
+    <p class="lead">Seconds in one dataset, days in another. Time rescaling, \(z=\Lambda^*(t)\), turns all of them into the same \(\mathrm{Exp}(1)\) gaps.</p>
+
+    <div class="demo" id="demo-collapse">
+      <div class="demo-head">
+        <div class="demo-title">Three datasets, three clocks, one noise</div>
+        <div class="demo-controls">
+          <button class="chip on" data-mode="data" aria-pressed="true">Data time</button>
+          <button class="chip" data-mode="noise" aria-pressed="false">Rescaled: z = Λ(t)</button>
+        </div>
+      </div>
+      <svg viewBox="0 0 940 360" role="img" aria-labelledby="collapse-desc">
+        <desc id="collapse-desc">Three simulated event streams: Hawkes bursts recorded in seconds, a regular Weibull renewal process recorded in hours, and a Markov-switching process recorded in days. In data time their gaps differ by orders of magnitude; after time rescaling all three look like a unit-rate Poisson process and their gap distributions coincide with Exp(1).</desc>
+        <g class="layer"></g>
+      </svg>
+      <p class="status" aria-live="polite"></p>
+      <p class="demo-foot">Exact intensities; SurF learns \(\Lambda_\theta\) to do this from data.</p>
+      <div class="tooltip" role="tooltip"></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ idea -->
+  <section id="idea">
+    <p class="kicker">The idea</p>
+    <h2>Run time rescaling both ways</h2>
+    <ul>
+      <li><strong>Noising</strong> (train): \(z_i=\Lambda_\theta(\tau_i\mid h_{i-1})\).</li>
+      <li><strong>Denoising</strong> (forecast): draw \(z\sim\mathrm{Exp}(1)\), solve \(\Lambda_\theta(\Delta t\mid h)=z\) by Newton, draw \(k\sim p_\theta(k\mid h,\Delta t)\).</li>
+    </ul>
+
+    <div class="demo" id="demo-flow">
+      <div class="demo-head">
+        <div class="demo-title">Noising and denoising with three event types</div>
+        <div class="demo-controls">
+          <button class="btn small" data-act="encode">① Encode the history</button>
+          <button class="btn small" data-act="decode">② Decode the next event</button>
+          <button class="btn small ghost" data-act="reset">Reset</button>
+        </div>
+      </div>
+      <svg viewBox="0 0 940 430" role="img" aria-labelledby="flow-desc">
+        <desc id="flow-desc">A three-type Hawkes process in which type A triggers B, B triggers C and C triggers A. Each lane shows one type's intensity and events. Encoding maps every event onto one shared noise axis. Decoding draws a noise value, maps it back to the time of the next event, and draws its type from the type probabilities at that time.</desc>
+        <g class="layer"></g>
+      </svg>
+      <p class="status" aria-live="polite"></p>
+      <p class="demo-foot">A triggers B, B triggers C, C triggers A. Hover over an event for details.</p>
+      <div class="tooltip" role="tooltip"></div>
+    </div>
+
+    <h3>One objective for every dataset</h3>
+    <p>Exact likelihood, no integral to estimate:</p>
+    <div class="math-block">\[\mathcal L_{\text{SurF}}(\theta)=\sum_{i=1}^{N}\Lambda_\theta(\tau_i\mid h_{i-1})+\Lambda_\theta(T-t_N\mid h_N)-\sum_{i=1}^{N}\log\lambda_\theta(\tau_i\mid h_{i-1})\;+\;\beta_{\text{type}}\,\mathcal L_{\text{type}}.\]</div>
+  </section>
+
+  <!-- ============================================================ heads -->
+  <section id="heads">
+    <p class="kicker">Architecture</p>
+    <h2>Three monotone heads for \(\Lambda_\theta\)</h2>
+    <p class="lead">Same encoder, no Monte Carlo; they differ in the intensity shapes they can express.</p>
+    <div class="heads">
+      <div class="head-card">
+        <h4>SurF-MoE</h4>
+        <span class="tag">closed form</span><span class="tag">λ decays</span>
+        <div class="formula">\(\Lambda_\theta=\sum_j \tfrac{w_j}{\gamma_j}\big(1-e^{-\gamma_j\Delta t}\big)\)</div>
+        <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity that decays after each event"><g data-shape="moe"></g></svg>
+        <p>Bursts that fade.</p>
+      </div>
+      <div class="head-card">
+        <h4>SurF-CSB</h4>
+        <span class="tag">closed form</span><span class="tag">λ rises</span>
+        <div class="formula">\(\Lambda_\theta=\sum_m \alpha_m\big[\mathrm{sp}(\beta_m\Delta t+\delta_m)-\mathrm{sp}(\delta_m)\big]\)</div>
+        <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity that rises after each event"><g data-shape="csb"></g></svg>
+        <p>Hazards that build up.</p>
+      </div>
+      <div class="head-card">
+        <h4>SurF-GLQ</h4>
+        <span class="tag">O(Q) per gap</span><span class="tag">any shape</span>
+        <div class="formula">\(\Lambda_\theta=\int_0^{\Delta t}\mathrm{softplus}\big(f_\theta(u,h)\big)\,du\)</div>
+        <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity of free shape after each event"><g data-shape="glq"></g></svg>
+        <p>Any shape, via Gauss–Legendre quadrature.</p>
+      </div>
+    </div>
+    <figure>
+      <img src="static/img/heads_intensity.png" alt="Learned intensities of the three heads next to the true intensity on a Hawkes sequence (left) and a Weibull renewal sequence (right)." loading="lazy">
+      <figcaption>Learned vs. true intensity (dashed): Hawkes (left), Weibull renewal (right).</figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ results -->
+  <section id="results">
+    <p class="kicker">Results</p>
+    <h2>Next-event prediction on six benchmarks</h2>
+    
+    <div class="takeaways">
+      <div class="takeaway"><div class="big">5 / 6</div><p>best next-event time RMSE</p></div>
+      <div class="takeaway"><div class="big">1 model</div><p>for all six datasets</p></div>
+      <div class="takeaway"><div class="big">5 / 6</div><p>zero-shot wins (leave-one-out)</p></div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model</th><th>Amazon</th><th>Retweet</th><th>Taxi</th><th>Earthquake</th><th>StackOverflow</th><th>Taobao</th></tr></thead>
+        <tbody>
+          <tr><td>RMTPP</td><td>0.620 <span class="acc">/ 31.9</span></td><td>22.31 <span class="acc">/ 55.9</span></td><td>0.371 <span class="acc">/ 90.5</span></td><td>2.087 <span class="acc">/ 45.1</span></td><td>1.376 <span class="acc">/ 35.0</span></td><td>0.531 <span class="acc">/ 44.2</span></td></tr>
+          <tr><td>NHP</td><td>0.621 <span class="acc">/ 32.9</span></td><td>21.90 <span class="acc">/ 60.0</span></td><td>0.369 <span class="acc">/ 91.5</span></td><td>2.294 <span class="acc">/ 45.2</span></td><td>1.372 <span class="acc">/ 45.0</span></td><td>0.531 <span class="acc">/ 44.2</span></td></tr>
+          <tr><td>THP</td><td>0.621 <span class="acc">/ 33.9</span></td><td>22.01 <span class="acc">/ 58.5</span></td><td>0.370 <span class="acc">/ 91.3</span></td><td>2.357 <span class="acc">/ 45.0</span></td><td>1.374 <span class="acc">/ 45.0</span></td><td>0.531 <span class="acc">/ 46.4</span></td></tr>
+          <tr><td>AttNHP</td><td>0.621 <span class="acc">/ 34.7</span></td><td>22.19 <span class="acc">/ 59.9</span></td><td>0.370 <span class="acc">/ 91.3</span></td><td>1.853 <span class="acc">/ 45.1</span></td><td>1.374 <span class="acc">/ 45.0</span></td><td>0.531 <span class="acc">/ 46.4</span></td></tr>
+          <tr><td>IFTPP</td><td>0.618 <span class="acc">/ 32.5</span></td><td>22.18 <span class="acc">/ 60.3</span></td><td>0.377 <span class="acc">/ 91.4</span></td><td>2.550 <span class="acc">/ 46.7</span></td><td>1.374 <span class="acc">/ 43.2</span></td><td>0.531 <span class="acc">/ 44.6</span></td></tr>
+          <tr><td>FullyNN</td><td>0.615 <span class="acc">/ –</span></td><td>21.92 <span class="acc">/ –</span></td><td>0.373 <span class="acc">/ –</span></td><td>2.330 <span class="acc">/ –</span></td><td>1.375 <span class="acc">/ –</span></td><td>0.529 <span class="acc">/ –</span></td></tr>
+          <tr><td>DTPP†</td><td>0.346 <span class="acc">/ 40.9</span></td><td>17.89 <span class="acc">/ 60.0</span></td><td class="best">0.283 <span class="acc">/ 92.9</span></td><td>1.372 <span class="acc">/ 47.3</span></td><td>1.034 <span class="acc">/ 49.6</span></td><td>0.224 <span class="acc">/ 59.9</span></td></tr>
+          <tr><td>NJDTPP</td><td>–</td><td>17.50 <span class="acc">/ 60.8</span></td><td>0.296 <span class="acc">/ 90.8</span></td><td>1.420 <span class="acc">/ 47.2</span></td><td>1.112 <span class="acc">/ 46.9</span></td><td>0.130 <span class="acc">/ 48.6</span></td></tr>
+          <tr><td>TimesFM</td><td>0.386 <span class="acc">/ –</span></td><td>17.69 <span class="acc">/ –</span></td><td>0.316 <span class="acc">/ –</span></td><td>1.367 <span class="acc">/ –</span></td><td>1.149 <span class="acc">/ –</span></td><td>0.131 <span class="acc">/ –</span></td></tr>
+          <tr class="surf"><td>SurF-MoE</td><td class="best">0.336 <span class="acc">/ 34.7</span></td><td>16.23 <span class="acc">/ 59.7</span></td><td>0.311 <span class="acc">/ 89.5</span></td><td>1.258 <span class="acc">/ 47.0</span></td><td>1.077 <span class="acc">/ 45.1</span></td><td>0.189 <span class="acc">/ 60.3</span></td></tr>
+          <tr class="surf"><td>SurF-CSB</td><td>0.409 <span class="acc">/ 33.1</span></td><td>15.81 <span class="acc">/ 59.5</span></td><td>0.288 <span class="acc">/ 90.5</span></td><td>1.256 <span class="acc">/ 47.2</span></td><td>1.039 <span class="acc">/ 44.7</span></td><td>0.224 <span class="acc">/ 57.2</span></td></tr>
+          <tr class="surf"><td>SurF-GLQ</td><td>0.409 <span class="acc">/ 34.2</span></td><td class="best">15.78 <span class="acc">/ 59.8</span></td><td>0.286 <span class="acc">/ 90.9</span></td><td class="best">1.228 <span class="acc">/ 47.3</span></td><td class="best">1.018 <span class="acc">/ 44.6</span></td><td class="best">0.126 <span class="acc">/ 56.2</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="table-cap"><b>Time RMSE ↓ / type accuracy (%) ↑.</b> † DTPP sees the true next time for its type prediction.</p>
+  </section>
+
+  <!-- ============================================================ zero-shot -->
+  <section id="zeroshot">
+    <p class="kicker">Zero-shot</p>
+    <h2>Forecasting a dataset it has never seen</h2>
+    <p class="lead">Leave-one-out: the target dataset is never seen.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model (target held out)</th><th>Amazon</th><th>Retweet</th><th>Taxi</th><th>Earthquake</th><th>StackOverflow</th><th>Taobao</th></tr></thead>
+        <tbody>
+          <tr><td>AttNHP</td><td>1.975</td><td>19.79</td><td>0.698</td><td>1.482</td><td>1.007</td><td>0.771</td></tr>
+          <tr><td>THP</td><td>0.913</td><td>19.23</td><td>2.759</td><td>1.447</td><td>3.676</td><td>1.922</td></tr>
+          <tr><td>DTPP</td><td>1.135</td><td>19.90</td><td>0.440</td><td>1.338</td><td class="best">0.861</td><td>0.795</td></tr>
+          <tr class="surf"><td>SurF-MoE</td><td>0.401</td><td>19.86</td><td>0.349</td><td>1.287</td><td>0.984</td><td class="best">0.198</td></tr>
+          <tr class="surf"><td>SurF-CSB</td><td class="best">0.330</td><td>19.35</td><td>0.333</td><td class="best">1.229</td><td>0.963</td><td>0.243</td></tr>
+          <tr class="surf"><td>SurF-GLQ</td><td>0.332</td><td class="best">19.10</td><td class="best">0.310</td><td>1.241</td><td>0.893</td><td>0.200</td></tr>
+          <tr class="ref"><td>DTPP trained on the target (reference)</td><td>0.332</td><td>16.20</td><td>0.285</td><td>1.382</td><td>0.851</td><td>0.223</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="table-cap"><b>Multi-horizon time RMSE ↓.</b> Last row: DTPP trained on the target, for reference.</p>
+  </section>
+
+  <!-- ============================================================ try it -->
+  <section id="try">
+    <p class="kicker">Try it</p>
+    <h2>Synthetic data example</h2>
+    <p class="lead">Three heads, five training datasets, one unseen dataset, all against the true process.</p>
+    <figure>
+      <img src="static/img/synthetic_cdfs.png" alt="CDFs of rescaled gaps against Exp(1) for six synthetic datasets and three heads." loading="lazy">
+      <figcaption>Rescaled-gap CDFs vs. Exp(1) (dashed). Bottom right: the unseen dataset.</figcaption>
+    </figure>
+    <div class="links" style="justify-content:flex-start">
+      <a class="btn" href="https://colab.research.google.com/github/MrRezaeiUofT/SurF/blob/main/examples/synthetic_example.ipynb">Open in Colab</a>
+      <a class="btn ghost" href="https://github.com/MrRezaeiUofT/SurF/blob/main/examples/synthetic_example.ipynb">View the notebook</a>
+    </div>
+<pre><code>git clone https://github.com/MrRezaeiUofT/SurF.git &amp;&amp; cd SurF
+pip install -e .                                  # the surf package
+python examples/synthetic_example.py              # all three heads (~5 min on a GPU)</code></pre>
+    <pre><code>import surf
+from surf import synthetic
+
+train = synthetic.simulate(500, seed=0, datasets=synthetic.SEEN, unit_jitter=1.0)  # 5 datasets
+test = synthetic.simulate(100, seed=1)                       # the same 5, plus 1 never seen
+model = surf.build_model("glq", train, num_types=synthetic.NUM_TYPES)   # "moe", "csb" or "glq"
+surf.train(model, train)
+
+z = surf.encode(model, test)                                 # noising: events -&gt; Exp(1) noise
+seq = max((s for s in test if s.dataset.name == "bursty"), key=len).prefix(20)
+dt = surf.decode(model, seq, [0.1, 0.7, 2.0])                # denoising: solve Λθ(Δt | h) = z
+p = surf.next_type_probs(model, seq, dt)                     # pθ(type | h, Δt)
+times, types = surf.generate(model, seq, horizon=10, n_samples=30)</code></pre>
+    <p>Own data: <code>surf.Sequence(times, type_ids)</code>. Paper experiments: see the <a href="https://github.com/MrRezaeiUofT/SurF#reproducing-the-paper">README</a>.</p>
+  </section>
+
+  <!-- ============================================================ bibtex -->
+  <section id="bibtex">
+    <p class="kicker">Citation</p>
+    <h2>BibTeX</h2>
+    <div class="bib">
+      <button class="btn small ghost" id="copy-bib">Copy</button>
+<pre><code id="bib-text">@inproceedings{rezaei2027surf,
+  title     = {SurF: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets},
+  author    = {Rezaei, Mohammad R. and Balaji, Tejas and Krishnan, Rahul G.},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2027},
+  url       = {https://arxiv.org/abs/2605.14069}
+}</code></pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">SurF · ICLR 2027 · University of Toronto &amp; Vector Institute ·
+    <a href="https://github.com/MrRezaeiUofT/SurF">github.com/MrRezaeiUofT/SurF</a></div>
+</footer>
+
+<script src="static/js/page.js?v=lite1"></script>
+</body>
+</html>

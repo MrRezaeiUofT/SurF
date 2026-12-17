@@ -1,0 +1,17 @@
+# Core: the surf package (training and evaluation) and examples/. `pip install -e .` installs these too.
+torch>=2.0
+numpy
+matplotlib
+tqdm
+hydra-core>=1.3
+omegaconf>=2.3
+
+# examples/ (synthetic data example and README animation)
+scipy
+pillow
+
+# Optional: baselines/ and hp_tuning/
+# easy-tpp            # EasyTPP baseline models, see https://github.com/ant-research/EasyTemporalPointProcess
+# scikit-learn
+# pyyaml
+# optuna

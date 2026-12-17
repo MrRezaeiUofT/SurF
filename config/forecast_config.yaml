@@ -1,0 +1,143 @@
+# Configuration for forecast.py (SurF forecasting evaluation).
+#
+# Run with:
+#   python -m surf.forecast train_path=/path/to/results
+#
+# Any value below can be overridden on the command line, e.g.:
+#   python -m surf.forecast train_path=/path/to/results forecast_mode=multi_horizon
+#   python -m surf.forecast train_path=/path/to/results \
+#       eval_domains.multi_horizon.taxi.forecast_horizon=20
+
+# Training/eval root folder (contains config.json and model checkpoints).
+# Required: there is no sensible default, so it must be provided at runtime.
+train_path: null
+
+# Which evaluation protocol to run: one_step | multi_horizon
+# This selects the `eval_domains` block below and the results subdirectory.
+# NOTE: this is purely an evaluation choice and is deliberately NOT read from the
+# training config -- the same checkpoint can be evaluated either way.
+forecast_mode: one_step
+
+# Folder name under <train_path>/forecasting_results/.
+# When null, defaults to the value of `forecast_mode`.
+results_subdir: null
+
+# Number of sequences to evaluate.
+num_sequences: 100
+# Number of examples for the forecast-time plots.
+forecast_times_num_examples: 10
+# Enable MC-dropout during inference (stochastic forward passes).
+enable_dropout_stochasticity: false
+# When true, sample z ~ Exp(1) for the Newton solve during forecasting.
+# When false, the deterministic z = 1 solve is used.
+sample_exp_z: false
+# Deterministic Newton solve for one-step forecasting. Matches
+# evaluate_one_step_benchmark; forced to false when sample_exp_z is true.
+forecast_one_step_deterministic: true
+# Upper clamp on a single predicted inter-arrival time. When null, a
+# data-adaptive clamp -- max(5 * p99.9, 2 * max) over observed inter-arrivals --
+# is derived automatically for one-step runs.
+max_forecast_dt: null
+
+# Per-dataset settings for each forecast mode.
+eval_domains:
+  one_step:
+    amazon:
+      dataset_name: amazon
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+    stackoverflow:
+      dataset_name: stackoverflow
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+    taxi:
+      dataset_name: taxi
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+    earthquake:
+      dataset_name: earthquake
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+    retweet:
+      dataset_name: retweet
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+    taobao:
+      dataset_name: taobao
+      min_seq_len: 2
+      context_size: null
+      forecast_horizon: 1
+
+  multi_horizon:
+    amazon:
+      dataset_name: amazon
+      min_seq_len: 40
+      context_size: 30
+      forecast_horizon: 10
+    stackoverflow:
+      dataset_name: stackoverflow
+      min_seq_len: 50
+      context_size: 30
+      forecast_horizon: 10
+    taxi:
+      dataset_name: taxi
+      min_seq_len: 35
+      context_size: 25
+      forecast_horizon: 10
+    earthquake:
+      dataset_name: earthquake
+      min_seq_len: 15
+      context_size: 10
+      forecast_horizon: 5
+    retweet:
+      dataset_name: retweet
+      min_seq_len: 30
+      context_size: 20
+      forecast_horizon: 10
+    taobao:
+      dataset_name: taobao
+      min_seq_len: 30
+      context_size: 20
+      forecast_horizon: 10
+
+# Pretrained (non-fine-tuned) foundation model.
+# Disabled by default, matching the commented-out block in the previous script.
+pretrained:
+  enabled: false
+  model_name: pretrained_foundation.pth
+  output_subdir: pretrained
+  suffix_template: "{dataset}"
+
+# Fine-tuned model variants to evaluate, in order.
+finetune_variants:
+  - name: finetuned
+    enabled: true
+    model_name_template: finetuned_{dataset}.pth
+    output_subdir: finetuned
+    suffix_template: finetuned_{dataset}
+
+  - name: best_rmse
+    enabled: true
+    model_name_template: finetuned_{dataset}_best_rmse.pth
+    output_subdir: finetuned_best_rmse
+    suffix_template: finetuned_best_rmse_{dataset}
+
+  - name: best_acc
+    enabled: true
+    model_name_template: finetuned_{dataset}_best_acc.pth
+    output_subdir: finetuned_best_acc
+    suffix_template: finetuned_best_acc_{dataset}
+
+# Keep Hydra from creating per-run output dirs / changing the working directory,
+# so relative paths behave exactly as they did before.
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false
