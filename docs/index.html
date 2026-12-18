@@ -109,10 +109,10 @@
     <p class="lead" data-edit="transformers.lead">Many recent neural point-process models such as THP and AttNHP are Transformers that read one token per event. Token positions only count events. The timing has to go in as a raw number in the dataset's own unit. Within one dataset that works well enough. Across datasets the same input holds a few milliseconds in one place and several weeks in another. A squared-error loss on these raw gaps is then dominated by the dataset with the longest ones. On held-out datasets both models had higher errors than SurF-GLQ on all six benchmarks. In the worst case the error was 9.6 times higher.</p>
     <figure class="story-fig">
       <div class="frame">
-        <img src="static/img/story_naive.gif?v=story3" width="800" height="480" loading="lazy"
-             alt="Three scenes. Irregular trade events are packed into evenly spaced tokens, so their timing is lost, and each token is given its raw gap in seconds. Gaps from spikes, trades and insurance claims, all in seconds, range from 0.0004 to over two million, and the claims make up 99.99999999 percent of a squared-error loss. A bar chart from the paper shows that THP and AttNHP, trained without the target dataset, have higher time RMSE than SurF-GLQ on all six benchmarks.">
+        <img src="static/img/story_naive.gif?v=story4" width="800" height="480" loading="lazy"
+             alt="Three scenes. Irregular trade events are packed into evenly spaced tokens, so their timing is lost, and each token is given its raw gap in seconds. Gaps from spikes, trades and insurance claims, all in seconds, range from 0.0004 to over two million, and the claims make up 99.99999999 percent of a squared-error loss. A bar chart from the paper shows that THP and AttNHP trained without the target dataset have much higher time RMSE than SurF-GLQ on Amazon, Taxi and Taobao.">
       </div>
-      <figcaption><span data-edit="transformers.caption">The first two scenes use simulated streams. The bar chart shows the leave-one-out results from the paper.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
+      <figcaption><span data-edit="transformers.caption">The first two scenes use simulated streams. The bar chart shows three of the six leave-one-out results in the paper. All six are in the zero-shot table below.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
     </figure>
   </section>
 
