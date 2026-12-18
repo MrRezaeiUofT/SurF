@@ -133,7 +133,43 @@
     });
   }
 
-  // ---------------------------------------------------------------- four-step clip player
+  // ---------------------------------------------------------------- story clips
+  // Each story GIF starts from its first frame when it first scrolls into view, and again on Replay.
+  // A fresh object URL restarts a GIF (or a fresh query string when fetch is unavailable).
+  (function () {
+    var figs = Array.prototype.slice.call(document.querySelectorAll(".story-fig"));
+    var plays = 0;
+    function restart(img) {
+      var src = img.getAttribute("data-gif");
+      if (!img._blob) {
+        img._blob = window.fetch && location.protocol !== "file:"
+          ? fetch(src).then(function (r) { return r.ok ? r.blob() : null; }).catch(function () { return null; })
+          : Promise.resolve(null);
+      }
+      img._blob.then(function (blob) {
+        if (img._url) { URL.revokeObjectURL(img._url); img._url = null; }
+        if (blob) { img._url = URL.createObjectURL(blob); img.src = img._url; return; }
+        plays += 1;
+        img.src = src + (src.indexOf("?") < 0 ? "?" : "&") + "play=" + plays;
+      });
+    }
+    figs.forEach(function (fig) {
+      var img = fig.querySelector("img"), btn = fig.querySelector(".replay");
+      img.setAttribute("data-gif", img.getAttribute("src"));
+      if (btn) btn.addEventListener("click", function () { restart(img); });
+    });
+    if (REDUCED || !("IntersectionObserver" in window)) return;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (!e.isIntersecting) return;
+        io.unobserve(e.target);
+        restart(e.target.querySelector("img"));
+      });
+    }, { threshold: 0.5 });
+    figs.forEach(function (f) { io.observe(f); });
+  })();
+
+  // ---------------------------------------------------------------- three-step clip player
   // Each step is its own GIF. Clips play in turn until the reader picks one; a GIF is restarted
   // from its first frame by giving it a fresh object URL (or a fresh query string off a server).
   (function () {
@@ -383,8 +419,8 @@
       layer.innerHTML = out;
       status.textContent = e < 0.5
         ? "In data time the median gaps are " + fmtUnit(rows[0].median, rows[0]) + ", " + fmtUnit(rows[1].median, rows[1]) +
-          " and " + fmtUnit(rows[2].median, rows[2]) + ": about five orders of magnitude apart."
-        : "After rescaling, all three are unit-rate Poisson streams on one axis without a unit, and their gap CDFs coincide with Exp(1).";
+          " and " + fmtUnit(rows[2].median, rows[2]) + ", about five orders of magnitude apart."
+        : "After rescaling, all three look like unit-rate Poisson streams on the same axis, and their gap CDFs match Exp(1).";
     }
 
     var chips = Array.prototype.slice.call(demo.querySelectorAll(".chip")), running = false;
@@ -464,7 +500,7 @@
       var ev = simulate(5, 14);
       state = { ev: ev, rng: mulberry32(2027), nGen: 0, encoded: false, pending: null,
                 T: ev[ev.length - 1].t * 1.55, Z: ev[ev.length - 1].zc * 1.55, lamMax: 1.4 };
-      setStatus("A Hawkes process with three event types. Press ① to map every event onto the noise axis.");
+      setStatus("A Hawkes process with three event types. Press Encode to map every event onto the noise axis.");
       render();
     }
     function setStatus(s) { status.innerHTML = s; }
@@ -569,14 +605,14 @@
     function encode() {
       if (state.encoded) return Promise.resolve();
       var ev = state.ev, n = ev.length, stagger = 120, fall = 600;
-      setStatus("Noising: each event's gap is rescaled, z<sub>i</sub> = Λ(t<sub>i</sub>) − Λ(t<sub>i−1</sub>). Events of all three types land on one axis and keep their type.");
+      setStatus("Each gap is rescaled as z<sub>i</sub> = Λ(t<sub>i</sub>) − Λ(t<sub>i−1</sub>). Events of all three types land on one axis and keep their type.");
       return animate(n * stagger + fall, function (s) {
         var ms = s * (n * stagger + fall);
         ev.forEach(function (e, i) { e.fall = Math.max(0, Math.min(1, (ms - i * stagger) / fall)); });
         render();
       }).then(function () {
         state.encoded = true;
-        setStatus("On the noise axis the gaps are i.i.d. Exp(1), whatever the type. Press ② to decode a new event.");
+        setStatus("On the noise axis the gaps are i.i.d. Exp(1) for every type. Press Decode to draw a new event.");
       });
     }
     function viewFits(t, z) { return t < 0.93 * state.T && z < 0.93 * state.Z; }
@@ -594,14 +630,14 @@
       }
       return grow.then(function () {
         state.pending = pend;
-        setStatus("Draw a noise value z ~ Exp(1): <b>z = " + f(z, 2) + "</b>, measured from the last event on the noise axis.");
+        setStatus("We draw a noise value z ~ Exp(1) and get <b>z = " + f(z, 2) + "</b>, counted from the last event on the noise axis.");
         return animate(800, function (s) { pend.slide = ease(s); render(); });
       }).then(function () { return wait(350); }).then(function () {
-        setStatus("Solve Λ(Δt | h) = z: the next event comes <b>Δt = " + f(dt, 2) + "</b> after the last one. The intensity runs until it fires.");
+        setStatus("Solving Λ(Δt | h) = z puts the next event <b>Δt = " + f(dt, 2) + "</b> after the last one. The intensity runs until it fires.");
         return animate(1000, function (s) { pend.rise = ease(s); pend.run = ease(s); render(); });
       }).then(function () { return wait(300); }).then(function () {
-        setStatus("Draw its type from p(type | h, Δt): A " + f(p[0], 2) + " · B " + f(p[1], 2) + " · C " + f(p[2], 2) +
-          " → <b>" + NAMES[k] + "</b>. It joins the history and changes the next intensities.");
+        setStatus("Its type is drawn from p(type | h, Δt), with A " + f(p[0], 2) + ", B " + f(p[1], 2) + " and C " + f(p[2], 2) +
+          ". This gives <b>" + NAMES[k] + "</b>. The new event joins the history and changes the next intensities.");
         pend.drop = 0;
         return animate(700, function (s) { pend.drop = s; render(); });
       }).then(function () { return wait(400); }).then(function () {

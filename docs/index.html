@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SurF: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets</title>
-  <meta name="description" content="SurF learns the time-rescaling map of event streams and runs it both ways: events to unit-free Exp(1) noise for training, noise to events for forecasting and generation. One set of weights trains across datasets and forecasts datasets it has never seen. ICLR 2027.">
+  <meta name="description" data-edit="meta.description" content="SurF learns the time-rescaling map of event streams and uses it in both directions. Events become unit-free Exp(1) noise for training and noise becomes the starting point for forecasting new events. One set of SurF weights can train on many datasets and forecast datasets it has never seen. ICLR 2027.">
   <meta property="og:title" content="SurF: Learning a Time-Rescaling Map for Event-Stream Forecasting Across Datasets">
-  <meta property="og:description" content="One unit-free noise for every event stream: noising, denoising and zero-shot forecasting with SurF (ICLR 2027).">
+  <meta property="og:description" data-edit="meta.share" content="SurF maps any event stream to the same unit-free noise so that one model can forecast datasets it has never seen (ICLR 2027).">
   <meta property="og:image" content="https://mrrezaeiuoft.github.io/SurF/static/img/teaser.png?v=877db3a">
   <meta property="og:url" content="https://mrrezaeiuoft.github.io/SurF/">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&family=JetBrains+Mono&display=swap">
-  <link rel="stylesheet" href="static/css/style.css?v=lite1">
+  <link rel="stylesheet" href="static/css/style.css?v=story1">
   <script>
     // Pick the theme before the page paints: the saved choice, else the system setting.
     (function () {
@@ -72,55 +72,114 @@
   </div>
 </header>
 
-<div class="wrap">
+<div class="wrap story">
+
+  <!-- ============================================================ 1. data -->
+  <section id="data">
+    <p class="kicker"><span class="step-no">1</span><span data-edit="data.kicker">The data</span></p>
+    <h2 data-edit="data.heading">Event streams</h2>
+    <p class="lead" data-edit="data.lead">Insurance claims, stock trades, neural spikes and many other kinds of data can all be represented as a list of time stamps with a type attached to each event. We want to read that history and predict when the next event will come and what type it will be.</p>
+    <figure class="story-fig">
+      <div class="frame">
+        <img src="static/img/story_data.gif?v=story2" width="800" height="480"
+             alt="Three event streams (insurance claims in days, stock trades in seconds, neural spikes in milliseconds) fill in over time. Each stream then splits into one row per event type, and a shaded region after the current time asks when the next event comes and which type it is.">
+      </div>
+      <figcaption><span data-edit="data.caption">Simulated streams for illustration.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ 2. challenges -->
+  <section id="challenges">
+    <p class="kicker"><span class="step-no">2</span><span data-edit="challenges.kicker">The challenges</span></p>
+    <h2 data-edit="challenges.heading">Why they are hard to forecast</h2>
+    <p class="lead" data-edit="challenges.lead">In real event series the events don't arrive on a regular grid. Models built for regular time series have to bin them or treat the gaps as a series. Either way the event types are lost. The gaps can be milliseconds in one dataset and months in another. Neural point-process models handle irregular times and event types but are trained on one dataset at a time in that dataset's time unit. So a new dataset needs a new model and there is no zero-shot forecasting or in-context learning.</p>
+    <figure class="story-fig">
+      <div class="frame">
+        <img src="static/img/story_challenges.gif?v=story2" width="800" height="480" loading="lazy"
+             alt="Four problems, one after another. Binning a bursty stream of trades leaves half the bins empty and squashes a burst into one count. Gaps between events range from below a millisecond to weeks across three datasets. Three event types trigger each other. Each dataset needs its own model, and a new dataset has none.">
+      </div>
+      <figcaption><span data-edit="challenges.caption">Irregular times, different time scales, many event types and new datasets.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ 3. plain Transformers -->
+  <section id="transformers">
+    <p class="kicker"><span class="step-no">3</span><span data-edit="transformers.kicker">What goes wrong</span></p>
+    <h2 data-edit="transformers.heading">Why a plain Transformer falls short</h2>
+    <p class="lead" data-edit="transformers.lead">Many recent neural point-process models such as THP and AttNHP are Transformers that read one token per event. Token positions only count events. The timing has to go in as a raw number in the dataset's own unit. Within one dataset that works well enough. Across datasets the same input holds a few milliseconds in one place and several weeks in another. A squared-error loss on these raw gaps is then dominated by the dataset with the longest ones. On held-out datasets both models had higher errors than SurF-GLQ on all six benchmarks. In the worst case the error was 9.6 times higher.</p>
+    <figure class="story-fig">
+      <div class="frame">
+        <img src="static/img/story_naive.gif?v=story3" width="800" height="480" loading="lazy"
+             alt="Three scenes. Irregular trade events are packed into evenly spaced tokens, so their timing is lost, and each token is given its raw gap in seconds. Gaps from spikes, trades and insurance claims, all in seconds, range from 0.0004 to over two million, and the claims make up 99.99999999 percent of a squared-error loss. A bar chart from the paper shows that THP and AttNHP, trained without the target dataset, have higher time RMSE than SurF-GLQ on all six benchmarks.">
+      </div>
+      <figcaption><span data-edit="transformers.caption">The first two scenes use simulated streams. The bar chart shows the leave-one-out results from the paper.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ 4. SurF -->
+  <section id="approach">
+    <p class="kicker"><span class="step-no">4</span><span data-edit="approach.kicker">Our approach</span></p>
+    <h2 data-edit="approach.heading">Map every stream to the same noise</h2>
+    <p class="lead" data-edit="approach.lead">The time rescaling theorem gives a way out. The gaps between events become independent \(\mathrm{Exp}(1)\) draws when time is measured with the cumulative intensity \(\Lambda\) of the process. This holds for any process and any time unit. SurF still uses a Transformer over the event history but trains it to output \(\Lambda_\theta\). What it predicts is unit-free noise and not a raw gap. It reads the exact event times and keeps each event's type. Every dataset ends up on the same unit-free scale. So one set of weights can train on many datasets at once and then forecast a new dataset from its history alone.</p>
+    <figure class="story-fig">
+      <div class="frame">
+        <img src="static/img/story_surf.gif?v=story3" width="800" height="480" loading="lazy"
+             alt="Spikes in milliseconds, trades in seconds and claims in days pass through SurF and land on one noise scale, where the mean gap of each stream is close to 1. Each event keeps its type. Then an earthquake stream in hours, never seen in training, is mapped the same way, and three forecast events are drawn from the noise and mapped back to time.">
+      </div>
+      <figcaption><span data-edit="approach.caption">Simulated streams rescaled with their true intensities. The clips below use the trained model.</span><button class="btn small ghost replay" type="button">Replay</button></figcaption>
+    </figure>
+  </section>
+
+  <!-- ============================================================ 5. how it works -->
+  <section id="how">
+    <p class="kicker"><span class="step-no">5</span><span data-edit="how.kicker">How it works</span></p>
+    <h2 data-edit="how.heading">Encoding, generation and zero-shot forecasting</h2>
+    <p class="lead" data-edit="how.lead">Here is a trained SurF-GLQ from the <a href="https://github.com/MrRezaeiUofT/SurF/tree/main/examples">synthetic data example</a> doing all three.</p>
   <div class="teaser steps" id="steps">
     <div class="step-tabs" role="tablist" aria-label="SurF in three steps">
       <button role="tab" class="step-tab" id="tab-encoding" aria-controls="step-panel" aria-selected="true"
               data-src="static/img/scene_encoding.gif?v=lite2" data-ms="10400"
               data-alt="Encoding: events of three types, each with its own intensity, drop onto one noise axis while the CDF of their rescaled gaps fills in and matches Exp(1).">
-        <span class="num">①</span> Encoding<span class="bar"></span></button>
+        <span class="num">1</span> <span data-edit="how.tab1">Encoding</span><span class="bar"></span></button>
       <button role="tab" class="step-tab" id="tab-generation" aria-controls="step-panel" aria-selected="false"
               data-src="static/img/scene_generation.gif?v=lite2" data-ms="11400"
               data-alt="Generation: a multi-type event stream is generated autoregressively; each noise draw is mapped back to the time of the next event, its type picks its lane, and the new event (gold outline) conditions the next intensities.">
-        <span class="num">②</span> Generation<span class="bar"></span></button>
+        <span class="num">2</span> <span data-edit="how.tab2">Generation</span><span class="bar"></span></button>
       <button role="tab" class="step-tab" id="tab-zeroshot" aria-controls="step-panel" aria-selected="false"
               data-src="static/img/scene_zeroshot.gif?v=lite2" data-ms="18700"
               data-alt="Zero-shot in-context learning and forecasting: a dataset the model never saw, in a new time unit and fed as times only, is encoded to Exp(1) noise and its future is forecast with the same weights, without retraining.">
-        <span class="num">③</span> Zero&#8209;shot in&#8209;context<span class="bar"></span></button>
+        <span class="num">3</span> <span data-edit="how.tab3">Zero&#8209;shot forecasting</span><span class="bar"></span></button>
     </div>
     <div class="frame" id="step-panel" role="tabpanel" aria-labelledby="tab-encoding">
       <img id="step-img" src="static/img/scene_encoding.gif?v=lite2" width="800" height="480"
            alt="Encoding: events of three types, each with its own intensity, drop onto one noise axis while the CDF of their rescaled gaps fills in and matches Exp(1).">
     </div>
     <div class="step-caps">
-      <p class="caption" data-step="encoding"><b>① Encoding.</b> \(z=\Lambda_\theta(t)\) maps events of every type onto one noise axis, where the gaps are \(\mathrm{Exp}(1)\).</p>
-      <p class="caption" data-step="generation" hidden><b>② Generation.</b> Draw \(z\sim\mathrm{Exp}(1)\), solve \(\Lambda_\theta(\Delta t\mid h)=z\), draw the type; repeat to generate multi-type streams autoregressively.</p>
-      <p class="caption" data-step="zeroshot" hidden><b>③ Zero-shot in-context.</b> Same weights, unseen dataset, new time unit: it reads the context and forecasts, with no retraining.</p>
+      <p class="caption" data-edit="how.caption1" data-step="encoding"><b>Encoding.</b> \(z=\Lambda_\theta(t)\) puts events of every type on one noise axis where the gaps follow \(\mathrm{Exp}(1)\).</p>
+      <p class="caption" data-edit="how.caption2" data-step="generation" hidden><b>Generation.</b> Draw \(z\sim\mathrm{Exp}(1)\) and solve \(\Lambda_\theta(\Delta t\mid h)=z\) to get the next time. Then draw its type. Repeating these steps generates a stream with several event types.</p>
+      <p class="caption" data-edit="how.caption3" data-step="zeroshot" hidden><b>Zero-shot forecasting.</b> The same weights run on a dataset they never saw that is recorded in a different time unit. The model reads the observed events and forecasts the next ones without retraining.</p>
     </div>
-    <p class="caption steps-note">From the trained SurF-GLQ of the <a href="https://github.com/MrRezaeiUofT/SurF/tree/main/examples">synthetic data example</a>.</p>
   </div>
+  </section>
 
-  <div class="tldr">
-    <strong>TL;DR.</strong> Time rescaling maps <em>every</em> point process to the same Exp(1) noise.
-    SurF learns that map and runs it both ways, so <strong>one model</strong> trains across datasets in different clocks and forecasts datasets it has <strong>never seen</strong>.
-  </div>
+  <div class="tldr" data-edit="tldr"><strong>TL;DR.</strong> Time rescaling turns <em>any</em> point process into the same Exp(1) noise. SurF learns that map and runs it in both directions. This lets <strong>one model</strong> train on datasets recorded in different time units and forecast datasets it has <strong>never seen</strong>.</div>
 
   <details class="abstract">
     <summary>Abstract</summary>
-    <p>Irregularly sampled multivariate event streams are hard to model with forecasters built for regularly sampled series: inter-event intervals span orders of magnitude, and time units differ from one corpus to the next. We propose Survival Flows or <strong>SurF</strong>, an event forecasting model built on the fact that the Time Rescaling Theorem (TRT) maps <em>every</em> point process to the same i.i.d. unit-rate exponential target. SurF learns the cumulative intensity that realizes this map; its output is unit-free comprising a single set of weights, with no per-dataset parameters, can be learned across heterogeneous event-stream datasets. We build a Transformer encoder to represent three monotone parameterizations of the cumulative intensity function that require no Monte Carlo integration to evaluate the likelihood (two closed-form, one a deterministic per-interval quadrature rule) enabling fast and accurate gradient estimation to learn the map.</p>
-    <p>On six real-world benchmarks, SurF attains the best next-event time RMSE on 5/6 and closely tails the best on Taxi. Under a leave-one-out protocol, in which the target corpus is excluded from training and model selection, SurF-GLQ attains lower time RMSE than these baselines trained the same way on 5/6 datasets and lower held-out NLL than DTPP on all six; on Amazon, Earthquake and Taobao it even matches or beats the baselines trained on the target corpus.</p>
+    <p data-edit="abstract.p1">Irregularly sampled multivariate event streams are hard to model with forecasters built for regularly sampled series: inter-event intervals span orders of magnitude, and time units differ from one corpus to the next. We propose Survival Flows or <strong>SurF</strong>, an event forecasting model built on the fact that the Time Rescaling Theorem (TRT) maps <em>every</em> point process to the same i.i.d. unit-rate exponential target. SurF learns the cumulative intensity that realizes this map. Its output is unit-free, so a single set of weights with no per-dataset parameters can be learned across heterogeneous event-stream datasets. We build a Transformer encoder to represent three monotone parameterizations of the cumulative intensity function that require no Monte Carlo integration to evaluate the likelihood (two closed-form, one a deterministic per-interval quadrature rule) enabling fast and accurate gradient estimation to learn the map.</p>
+    <p data-edit="abstract.p2">On six real-world benchmarks, SurF attains the best next-event time RMSE on 5/6 and closely tails the best on Taxi. Under a leave-one-out protocol, in which the target corpus is excluded from training and model selection, SurF-GLQ attains lower time RMSE than these baselines trained the same way on 5/6 datasets and lower held-out NLL than DTPP on all six; on Amazon, Earthquake and Taobao it even matches or beats the baselines trained on the target corpus.</p>
   </details>
 </div>
 
 <nav class="toc" aria-label="Sections">
   <ul>
-    <li><a href="#problem">The problem</a></li>
-    <li><a href="#idea">Noising &amp; denoising</a></li>
-    <li><a href="#heads">Three heads</a></li>
-    <li><a href="#results">Results</a></li>
-    <li><a href="#zeroshot">Zero-shot</a></li>
-    <li><a href="#try">Try it</a></li>
-    <li><a href="#bibtex">BibTeX</a></li>
+    <li><a data-edit="toc.1" href="#problem">Different clocks</a></li>
+    <li><a data-edit="toc.2" href="#idea">Noising &amp; denoising</a></li>
+    <li><a data-edit="toc.3" href="#heads">Three heads</a></li>
+    <li><a data-edit="toc.4" href="#results">Results</a></li>
+    <li><a data-edit="toc.5" href="#zeroshot">Zero-shot</a></li>
+    <li><a data-edit="toc.6" href="#try">Try it</a></li>
+    <li><a data-edit="toc.7" href="#bibtex">BibTeX</a></li>
   </ul>
 </nav>
 
@@ -128,13 +187,13 @@
 
   <!-- ============================================================ problem -->
   <section id="problem">
-    <p class="kicker">The problem</p>
-    <h2>Every dataset ticks in its own clock</h2>
-    <p class="lead">Seconds in one dataset, days in another. Time rescaling, \(z=\Lambda^*(t)\), turns all of them into the same \(\mathrm{Exp}(1)\) gaps.</p>
+    <p class="kicker" data-edit="problem.kicker">Different clocks</p>
+    <h2 data-edit="problem.heading">Every dataset ticks in its own clock</h2>
+    <p class="lead" data-edit="problem.lead">One dataset is recorded in seconds and another in days. Rescaling time with \(z=\Lambda^*(t)\) turns both into the same \(\mathrm{Exp}(1)\) gaps. Switch between the two views below.</p>
 
     <div class="demo" id="demo-collapse">
       <div class="demo-head">
-        <div class="demo-title">Three datasets, three clocks, one noise</div>
+        <div class="demo-title" data-edit="problem.demo_title">Three datasets with three clocks share one noise</div>
         <div class="demo-controls">
           <button class="chip on" data-mode="data" aria-pressed="true">Data time</button>
           <button class="chip" data-mode="noise" aria-pressed="false">Rescaled: z = Λ(t)</button>
@@ -145,26 +204,26 @@
         <g class="layer"></g>
       </svg>
       <p class="status" aria-live="polite"></p>
-      <p class="demo-foot">Exact intensities; SurF learns \(\Lambda_\theta\) to do this from data.</p>
+      <p class="demo-foot" data-edit="problem.demo_note">These use the true intensities. SurF learns \(\Lambda_\theta\) to do the same from data.</p>
       <div class="tooltip" role="tooltip"></div>
     </div>
   </section>
 
   <!-- ============================================================ idea -->
   <section id="idea">
-    <p class="kicker">The idea</p>
-    <h2>Run time rescaling both ways</h2>
+    <p class="kicker" data-edit="idea.kicker">The idea</p>
+    <h2 data-edit="idea.heading">Run time rescaling both ways</h2>
     <ul>
-      <li><strong>Noising</strong> (train): \(z_i=\Lambda_\theta(\tau_i\mid h_{i-1})\).</li>
-      <li><strong>Denoising</strong> (forecast): draw \(z\sim\mathrm{Exp}(1)\), solve \(\Lambda_\theta(\Delta t\mid h)=z\) by Newton, draw \(k\sim p_\theta(k\mid h,\Delta t)\).</li>
+      <li data-edit="idea.noising"><strong>Noising</strong> is used in training. Each gap becomes \(z_i=\Lambda_\theta(\tau_i\mid h_{i-1})\).</li>
+      <li data-edit="idea.denoising"><strong>Denoising</strong> is used to forecast. Draw \(z\sim\mathrm{Exp}(1)\) and solve \(\Lambda_\theta(\Delta t\mid h)=z\) with Newton's method. Then draw the type \(k\sim p_\theta(k\mid h,\Delta t)\).</li>
     </ul>
 
     <div class="demo" id="demo-flow">
       <div class="demo-head">
-        <div class="demo-title">Noising and denoising with three event types</div>
+        <div class="demo-title" data-edit="idea.demo_title">Noising and denoising with three event types</div>
         <div class="demo-controls">
-          <button class="btn small" data-act="encode">① Encode the history</button>
-          <button class="btn small" data-act="decode">② Decode the next event</button>
+          <button class="btn small" data-act="encode">Encode the history</button>
+          <button class="btn small" data-act="decode">Decode the next event</button>
           <button class="btn small ghost" data-act="reset">Reset</button>
         </div>
       </div>
@@ -173,58 +232,57 @@
         <g class="layer"></g>
       </svg>
       <p class="status" aria-live="polite"></p>
-      <p class="demo-foot">A triggers B, B triggers C, C triggers A. Hover over an event for details.</p>
+      <p class="demo-foot" data-edit="idea.demo_note">In this example A triggers B, B triggers C and C triggers A. Hover over an event to see its details.</p>
       <div class="tooltip" role="tooltip"></div>
     </div>
 
-    <h3>One objective for every dataset</h3>
-    <p>Exact likelihood, no integral to estimate:</p>
+    <h3 data-edit="idea.objective_heading">One objective for every dataset</h3>
+    <p data-edit="idea.objective_text">The likelihood is exact, so there is no integral to estimate by sampling.</p>
     <div class="math-block">\[\mathcal L_{\text{SurF}}(\theta)=\sum_{i=1}^{N}\Lambda_\theta(\tau_i\mid h_{i-1})+\Lambda_\theta(T-t_N\mid h_N)-\sum_{i=1}^{N}\log\lambda_\theta(\tau_i\mid h_{i-1})\;+\;\beta_{\text{type}}\,\mathcal L_{\text{type}}.\]</div>
   </section>
 
   <!-- ============================================================ heads -->
   <section id="heads">
-    <p class="kicker">Architecture</p>
-    <h2>Three monotone heads for \(\Lambda_\theta\)</h2>
-    <p class="lead">Same encoder, no Monte Carlo; they differ in the intensity shapes they can express.</p>
+    <p class="kicker" data-edit="heads.kicker">Architecture</p>
+    <h2 data-edit="heads.heading">Three monotone heads for \(\Lambda_\theta\)</h2>
+    <p class="lead" data-edit="heads.lead">All three share the same encoder and none of them needs Monte Carlo. They differ in the intensity shapes they can represent.</p>
     <div class="heads">
       <div class="head-card">
         <h4>SurF-MoE</h4>
         <span class="tag">closed form</span><span class="tag">λ decays</span>
         <div class="formula">\(\Lambda_\theta=\sum_j \tfrac{w_j}{\gamma_j}\big(1-e^{-\gamma_j\Delta t}\big)\)</div>
         <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity that decays after each event"><g data-shape="moe"></g></svg>
-        <p>Bursts that fade.</p>
+        <p data-edit="heads.card1">Good for bursts that fade.</p>
       </div>
       <div class="head-card">
         <h4>SurF-CSB</h4>
         <span class="tag">closed form</span><span class="tag">λ rises</span>
         <div class="formula">\(\Lambda_\theta=\sum_m \alpha_m\big[\mathrm{sp}(\beta_m\Delta t+\delta_m)-\mathrm{sp}(\delta_m)\big]\)</div>
         <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity that rises after each event"><g data-shape="csb"></g></svg>
-        <p>Hazards that build up.</p>
+        <p data-edit="heads.card2">Good for hazards that build up.</p>
       </div>
       <div class="head-card">
         <h4>SurF-GLQ</h4>
         <span class="tag">O(Q) per gap</span><span class="tag">any shape</span>
         <div class="formula">\(\Lambda_\theta=\int_0^{\Delta t}\mathrm{softplus}\big(f_\theta(u,h)\big)\,du\)</div>
         <svg viewBox="0 0 200 70" aria-label="Sketch: an intensity of free shape after each event"><g data-shape="glq"></g></svg>
-        <p>Any shape, via Gauss–Legendre quadrature.</p>
+        <p data-edit="heads.card3">Handles any shape with Gauss–Legendre quadrature.</p>
       </div>
     </div>
     <figure>
       <img src="static/img/heads_intensity.png" alt="Learned intensities of the three heads next to the true intensity on a Hawkes sequence (left) and a Weibull renewal sequence (right)." loading="lazy">
-      <figcaption>Learned vs. true intensity (dashed): Hawkes (left), Weibull renewal (right).</figcaption>
+      <figcaption data-edit="heads.caption">Learned intensities next to the true one (dashed) for a Hawkes process (left) and a Weibull renewal process (right).</figcaption>
     </figure>
   </section>
 
   <!-- ============================================================ results -->
   <section id="results">
-    <p class="kicker">Results</p>
-    <h2>Next-event prediction on six benchmarks</h2>
-    
+    <p class="kicker" data-edit="results.kicker">Results</p>
+    <h2 data-edit="results.heading">Next-event prediction on six benchmarks</h2>
     <div class="takeaways">
-      <div class="takeaway"><div class="big">5 / 6</div><p>best next-event time RMSE</p></div>
-      <div class="takeaway"><div class="big">1 model</div><p>for all six datasets</p></div>
-      <div class="takeaway"><div class="big">5 / 6</div><p>zero-shot wins (leave-one-out)</p></div>
+      <div class="takeaway"><div class="big" data-edit="results.stat1">5 / 6</div><p data-edit="results.stat1_text">best next-event time RMSE</p></div>
+      <div class="takeaway"><div class="big" data-edit="results.stat2">1 model</div><p data-edit="results.stat2_text">for all six datasets</p></div>
+      <div class="takeaway"><div class="big" data-edit="results.stat3">5 / 6</div><p data-edit="results.stat3_text">zero-shot wins (leave-one-out)</p></div>
     </div>
 
     <div class="table-wrap">
@@ -246,14 +304,14 @@
         </tbody>
       </table>
     </div>
-    <p class="table-cap"><b>Time RMSE ↓ / type accuracy (%) ↑.</b> † DTPP sees the true next time for its type prediction.</p>
+    <p class="table-cap" data-edit="results.table_caption"><b>Time RMSE ↓ / type accuracy (%) ↑.</b> † DTPP is given the true next event time when it predicts the type.</p>
   </section>
 
   <!-- ============================================================ zero-shot -->
   <section id="zeroshot">
-    <p class="kicker">Zero-shot</p>
-    <h2>Forecasting a dataset it has never seen</h2>
-    <p class="lead">Leave-one-out: the target dataset is never seen.</p>
+    <p class="kicker" data-edit="zeroshot.kicker">Zero-shot</p>
+    <h2 data-edit="zeroshot.heading">Forecasting a dataset it has never seen</h2>
+    <p class="lead" data-edit="zeroshot.lead">We hold out one dataset at a time and train on the other five. The held-out dataset is not used for training or for model selection.</p>
     <div class="table-wrap">
       <table>
         <thead><tr><th>Model (target held out)</th><th>Amazon</th><th>Retweet</th><th>Taxi</th><th>Earthquake</th><th>StackOverflow</th><th>Taobao</th></tr></thead>
@@ -268,17 +326,17 @@
         </tbody>
       </table>
     </div>
-    <p class="table-cap"><b>Multi-horizon time RMSE ↓.</b> Last row: DTPP trained on the target, for reference.</p>
+    <p class="table-cap" data-edit="zeroshot.table_caption"><b>Multi-horizon time RMSE ↓.</b> The last row shows DTPP trained on the target dataset itself as a reference.</p>
   </section>
 
   <!-- ============================================================ try it -->
   <section id="try">
-    <p class="kicker">Try it</p>
-    <h2>Synthetic data example</h2>
-    <p class="lead">Three heads, five training datasets, one unseen dataset, all against the true process.</p>
+    <p class="kicker" data-edit="try.kicker">Try it</p>
+    <h2 data-edit="try.heading">Synthetic data example</h2>
+    <p class="lead" data-edit="try.lead">The example trains all three heads on five synthetic datasets and compares them with the true process on a sixth dataset they never saw.</p>
     <figure>
       <img src="static/img/synthetic_cdfs.png" alt="CDFs of rescaled gaps against Exp(1) for six synthetic datasets and three heads." loading="lazy">
-      <figcaption>Rescaled-gap CDFs vs. Exp(1) (dashed). Bottom right: the unseen dataset.</figcaption>
+      <figcaption data-edit="try.caption">CDF of the rescaled gaps for each dataset with Exp(1) as the dashed line. The unseen dataset is at the bottom right.</figcaption>
     </figure>
     <div class="links" style="justify-content:flex-start">
       <a class="btn" href="https://colab.research.google.com/github/MrRezaeiUofT/SurF/blob/main/examples/synthetic_example.ipynb">Open in Colab</a>
@@ -300,7 +358,7 @@ seq = max((s for s in test if s.dataset.name == "bursty"), key=len).prefix(20)
 dt = surf.decode(model, seq, [0.1, 0.7, 2.0])                # denoising: solve Λθ(Δt | h) = z
 p = surf.next_type_probs(model, seq, dt)                     # pθ(type | h, Δt)
 times, types = surf.generate(model, seq, horizon=10, n_samples=30)</code></pre>
-    <p>Own data: <code>surf.Sequence(times, type_ids)</code>. Paper experiments: see the <a href="https://github.com/MrRezaeiUofT/SurF#reproducing-the-paper">README</a>.</p>
+    <p data-edit="try.own_data">Wrap each of your own streams as <code>surf.Sequence(times, type_ids)</code> to use your own data. The <a href="https://github.com/MrRezaeiUofT/SurF#reproducing-the-paper">README</a> explains how to reproduce the paper experiments.</p>
   </section>
 
   <!-- ============================================================ bibtex -->
@@ -325,6 +383,6 @@ times, types = surf.generate(model, seq, horizon=10, n_samples=30)</code></pre>
     <a href="https://github.com/MrRezaeiUofT/SurF">github.com/MrRezaeiUofT/SurF</a></div>
 </footer>
 
-<script src="static/js/page.js?v=lite1"></script>
+<script src="static/js/page.js?v=story1"></script>
 </body>
 </html>
