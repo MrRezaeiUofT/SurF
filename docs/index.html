@@ -106,7 +106,7 @@
   <section id="transformers">
     <p class="kicker"><span class="step-no">3</span><span data-edit="transformers.kicker">What goes wrong</span></p>
     <h2 data-edit="transformers.heading">Why a plain Transformer falls short</h2>
-    <p class="lead" data-edit="transformers.lead">Many recent neural point-process models such as THP and AttNHP are Transformers that read one token per event. Token positions only count events. The timing has to go in as a raw number in the dataset's own unit. Within one dataset that works well enough. Across datasets the same input holds a few milliseconds in one place and several weeks in another. A squared-error loss on these raw gaps is then dominated by the dataset with the longest ones. On held-out datasets both models had higher errors than SurF-GLQ on all six benchmarks. In the worst case the error was 9.6 times higher.</p>
+    <p class="lead" data-edit="transformers.lead">Many recent neural point-process models, THP and AttNHP among them, are Transformers that read one token per event. Token positions only count events, so the timing has to be fed in separately as a raw number in whatever unit the dataset uses. That works fine inside one dataset. Once you mix datasets, the same input can mean a few milliseconds in one place and several weeks in another, and a squared-error loss on the raw gaps ends up dominated by whichever dataset has the longest gaps. We see this in the paper's leave-one-out test. When the target dataset is held out of training, both models do worse than SurF-GLQ on all six benchmarks, and on some datasets their error is several times larger (up to 9.6 times on Taobao).</p>
     <figure class="story-fig">
       <div class="frame">
         <img src="static/img/story_naive.gif?v=story4" width="800" height="480" loading="lazy"
@@ -120,7 +120,7 @@
   <section id="approach">
     <p class="kicker"><span class="step-no">4</span><span data-edit="approach.kicker">Our approach</span></p>
     <h2 data-edit="approach.heading">Map every stream to the same noise</h2>
-    <p class="lead" data-edit="approach.lead">The time rescaling theorem gives a way out. The gaps between events become independent \(\mathrm{Exp}(1)\) draws when time is measured with the cumulative intensity \(\Lambda\) of the process. This holds for any process and any time unit. SurF still uses a Transformer over the event history but trains it to output \(\Lambda_\theta\). What it predicts is unit-free noise and not a raw gap. It reads the exact event times and keeps each event's type. Every dataset ends up on the same unit-free scale. So one set of weights can train on many datasets at once and then forecast a new dataset from its history alone.</p>
+    <p class="lead" data-edit="approach.lead">The time rescaling theorem gives us a way around this. If you measure time with a process's cumulative intensity \(\Lambda\) instead of the clock, the gaps between events become independent \(\mathrm{Exp}(1)\) draws no matter what the process is or what unit it was recorded in. SurF still uses a Transformer over the event history, but it does not predict the next gap in seconds or days. Its head outputs \(\Lambda_\theta(\tau\mid h)\), the cumulative intensity over a gap \(\tau\) after the last event. It reads the exact event times along with each event's type. When the model fits well, the rescaled gaps look like \(\mathrm{Exp}(1)\) noise in every dataset, so every dataset gives it the same kind of target. This is why we can train one model on many datasets at once and then forecast a new one just from its recent history.</p>
     <figure class="story-fig">
       <div class="frame">
         <img src="static/img/story_surf.gif?v=story3" width="800" height="480" loading="lazy"
@@ -162,7 +162,7 @@
   </div>
   </section>
 
-  <div class="tldr" data-edit="tldr"><strong>TL;DR.</strong> Time rescaling turns <em>any</em> point process into the same Exp(1) noise. SurF learns that map and runs it in both directions. This lets <strong>one model</strong> train on datasets recorded in different time units and forecast datasets it has <strong>never seen</strong>.</div>
+  <div class="tldr" data-edit="tldr"><strong>TL;DR.</strong> The time rescaling theorem says that if you replace each event time \(t_i\) with \(z_i=\Lambda^*(t_i)\), where \(\Lambda^*\) is the process's cumulative conditional intensity, the gaps between the \(z_i\) are i.i.d. \(\mathrm{Exp}(1)\) for every point process. SurF learns this map as \(\Lambda_\theta\), a Transformer with a monotone output head. We run it forward to turn events into \(\mathrm{Exp}(1)\) noise for training and backward to turn \(\mathrm{Exp}(1)\) samples into future event times for forecasting. The noise has no units, so <strong>one model</strong> can train on datasets recorded in seconds, hours or days and forecast datasets it has <strong>never seen</strong>.</div>
 
   <details class="abstract">
     <summary>Abstract</summary>
