@@ -1,5 +1,5 @@
 # =============================================================================
-# SurF hyperparameter search — best practices
+# SurF hyperparameter search — best practices 
 # =============================================================================
 # Run: python hp_tuning.py  (from SurF/hp_tuning/; uses Hydra + Optuna)
 #
